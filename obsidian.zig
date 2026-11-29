@@ -1068,9 +1068,9 @@ fn rewriteLocalMediaForms(
 
         if (hit.protection != .active) {
             try out.appendSlice(allocator, raw);
-            if (hit.protection == .unsupported_container) {
+            if (hit.protection == .unsupported_container or hit.protection == .html_comment) {
                 class = ConversionClass.worse(class, .human_review);
-                try appendMediaRewriteFinding(allocator, findings, source_path, raw, target, .unresolved, null, "unsupported_container: container-context reference left unchanged");
+                try appendMediaRewriteFinding(allocator, findings, source_path, raw, target, .unresolved, null, if (hit.protection == .html_comment) "html_comment: commented reference left unchanged" else "unsupported_container: container-context reference left unchanged");
                 try hazards.append(allocator, .{ .kind = .unresolved_link, .source_path = source_path, .detail = try allocator.dupe(u8, raw) });
             } else if (hit.protection == .indented_code) {
                 try appendMediaRewriteFinding(allocator, findings, source_path, raw, target, .skipped_fence, null, "inside indented code; left unchanged");
@@ -1192,7 +1192,7 @@ fn rewriteBody(
 
         if (hit.in_fence) {
             try out.appendSlice(allocator, raw_full);
-            const unsupported_container = hit.protection == .unsupported_container;
+            const unsupported_container = hit.protection == .unsupported_container or hit.protection == .html_comment;
             if (unsupported_container) class = ConversionClass.worse(class, .human_review);
             try findings.append(allocator, .{
                 .source_path = source_path,
@@ -1201,7 +1201,7 @@ fn rewriteBody(
                 .status = if (unsupported_container) .unresolved else .skipped_fence,
                 .is_embed = hit.is_embed,
                 .note = if (unsupported_container)
-                    "unsupported_container: container-context reference left unchanged"
+                    if (hit.protection == .html_comment) "html_comment: commented reference left unchanged" else "unsupported_container: container-context reference left unchanged"
                 else if (hit.protection == .indented_code)
                     "inside indented code; left unchanged"
                 else
@@ -3091,4 +3091,47 @@ test "fixture: obsidian wiki scanner fences inline code false-skip and A/B/A evi
     try expectReportLinkResolved(report, gpa, "![[a.png|one]]", "content/Notes/Page.assets/a.png");
     try expectReportLinkResolved(report, gpa, "![[b.png|two]]", "content/Notes/Page.assets/b.png");
     try expectReportLinkResolved(report, gpa, "![[a.png|three]]", "content/Notes/Page.assets/a.png");
+}
+
+test "fixture: obsidian comments protect wiki and media forms" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const vault = "fixtures/.test-obsidian-comment-scan";
+    const out = "fixtures/.test-obsidian-comment-scan-out";
+    Io.Dir.cwd().deleteTree(io, vault) catch {};
+    Io.Dir.cwd().deleteTree(io, out) catch {};
+    defer Io.Dir.cwd().deleteTree(io, vault) catch {};
+    defer Io.Dir.cwd().deleteTree(io, out) catch {};
+
+    try Io.Dir.cwd().createDirPath(io, vault ++ "/Notes");
+    try Io.Dir.cwd().createDirPath(io, vault ++ "/Attachments");
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/Attachments/inactive.png", .data = "inactive" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/Attachments/active.png", .data = "active" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/Attachments/doc.pdf", .data = "pdf" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/Notes/Page.md", .data =
+        \\# Page
+        \\
+        \\<!--
+        \\![[Attachments/inactive.png]]
+        \\[[Attachments/doc.pdf]]
+        \\![md](Attachments/inactive.png)
+        \\-->
+        \\![active](Attachments/active.png)
+        \\
+    });
+
+    try run(io, gpa, .{ .vault_dir = vault, .out_dir = out, .quiet = true });
+    var root = try Io.Dir.cwd().openDir(io, out, .{});
+    defer root.close(io);
+    try std.testing.expect(pathExists(io, root, "content/Notes/Page.assets/Attachments/active.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Notes/Page.assets/Attachments/inactive.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Notes/Page.assets/Attachments/doc.pdf"));
+    const page = try readFileAlloc(io, root, "content/Notes/Page.md", gpa);
+    defer gpa.free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![[Attachments/inactive.png]]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "[[Attachments/doc.pdf]]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![active](Page.assets/Attachments/active.png)") != null);
+    const report = try readFileAlloc(io, root, "report.json", gpa);
+    defer gpa.free(report);
+    try std.testing.expect(std.mem.indexOf(u8, report, "html_comment: commented reference left unchanged") != null);
 }

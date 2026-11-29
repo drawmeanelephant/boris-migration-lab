@@ -27,12 +27,29 @@ media may not.
 
   Container-aware Markdown is intentionally conservative. Simple
   blockquote/list-prefixed fence-looking lines open an uncertain container
-  fence region, and references on explicitly container-prefixed lines are left
-  raw with `unsupported_container` human-review evidence rather than copied or
+  fence region. Closing fences are recognized only when structurally valid in
+  the opener's context: blockquote markers are parsed rather than byte-matched
+  (including optional leading space, repeated quote markers, and optional
+  space after `>`), and list closers must indent into the same item. Proven
+  valid closers end the protected region; unproven variants do not.
+  References on explicitly container-prefixed lines are left raw with
+  `unsupported_container` human-review evidence rather than copied or
   mislabeled as ordinary fenced code. Lines indented by four spaces or a tab
   are treated as indented code and are never rewritten. The importer does not
   prove complex container continuation semantics; uncertainty always means no
-  copy and no rewrite. Empty inline/HTML destinations are explicit non-local
+  copy and no rewrite.
+
+  HTML comments are inactive regions from `<!--` through `-->`, including
+  multiline comments. Commented HTML, Markdown, and Obsidian wiki media forms
+  are never copied or rewritten; they produce precise `html_comment` evidence
+  where scanned. An unterminated comment conservatively protects the rest of
+  the input. Container-prefixed reference definitions are recognized as
+  unsupported evidence rather than zero-hit holes. When one reference label
+  is used both actively and in an unsupported container, active definition
+  resolution is order-independent and the container use is separate explicit
+  unsupported evidence.
+
+  Empty inline/HTML destinations are explicit non-local
   evidence instead of zero-hit pass-through. External, protocol-relative,
   data, fragment, empty, and otherwise non-local forms are never rewritten and
   must leave precise evidence.

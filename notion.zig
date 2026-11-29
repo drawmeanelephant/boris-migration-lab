@@ -1001,9 +1001,9 @@ fn rewriteLocalMediaForms(
         const raw = body[hit.start..hit.end];
         if (hit.protection != .active) {
             try out.appendSlice(retain, raw);
-            if (hit.protection == .unsupported_container) {
+            if (hit.protection == .unsupported_container or hit.protection == .html_comment) {
                 class = ConversionClass.worse(class, .human_review);
-                try appendLocalMediaFinding(retain, page_links, page_export_path, raw, .unresolved, null, "unsupported_container: container-context reference left unchanged");
+                try appendLocalMediaFinding(retain, page_links, page_export_path, raw, .unresolved, null, if (hit.protection == .html_comment) "html_comment: commented reference left unchanged" else "unsupported_container: container-context reference left unchanged");
             } else if (hit.protection == .indented_code) {
                 try appendLocalMediaFinding(retain, page_links, page_export_path, raw, .skipped_fence, null, "inside indented code; left unchanged");
             } else {
@@ -1114,14 +1114,14 @@ fn rewriteBody(
         const raw_full = pre_body[hit.start..hit.end];
         if (hit.in_fence) {
             try out.appendSlice(retain, raw_full);
-            const unsupported_container = hit.protection == .unsupported_container;
+            const unsupported_container = hit.protection == .unsupported_container or hit.protection == .html_comment;
             if (unsupported_container) class = ConversionClass.worse(class, .human_review);
             try page_links.append(retain, .{
                 .source_path = page_export_path,
                 .raw = try retain.dupe(u8, raw_full),
                 .status = if (unsupported_container) .unresolved else .skipped_fence,
                 .note = if (unsupported_container)
-                    "unsupported_container: container-context reference left unchanged"
+                    if (hit.protection == .html_comment) "html_comment: commented reference left unchanged" else "unsupported_container: container-context reference left unchanged"
                 else if (hit.protection == .indented_code)
                     "inside indented code; left unchanged"
                 else
@@ -2741,4 +2741,84 @@ test "fixture: notion container fences protect inactive media and mark container
     defer gpa.free(report);
     try std.testing.expect(std.mem.indexOf(u8, report, "unsupported_container: container-context reference left unchanged") != null);
     try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"![top-active](media/active.png)\"") != null);
+}
+
+test "fixture: notion conservative scanner adversarial matrix" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const export_dir = "fixtures/.test-notion-scanner-matrix";
+    const out = "fixtures/.test-notion-scanner-matrix-out";
+    Io.Dir.cwd().deleteTree(io, export_dir) catch {};
+    Io.Dir.cwd().deleteTree(io, out) catch {};
+    defer Io.Dir.cwd().deleteTree(io, export_dir) catch {};
+    defer Io.Dir.cwd().deleteTree(io, out) catch {};
+
+    try Io.Dir.cwd().createDirPath(io, export_dir ++ "/media");
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/active.png", .data = "active" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/inactive.png", .data = "inactive" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/comment.png", .data = "comment" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/img.png", .data = "img" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/Page.md", .data =
+        \\# Page
+        \\
+        \\> ```markdown
+        \\> ![qinactive](media/inactive.png)
+        \\>```
+        \\![qactive](media/active.png)
+        \\
+        \\  > ```
+        \\  > ![indent-inactive](media/inactive.png)
+        \\  > ```
+        \\![indent-active](media/active.png)
+        \\
+        \\<!--
+        \\<img src="media/comment.png">
+        \\![cm](media/comment.png)
+        \\-->
+        \\![post-comment](media/active.png)
+        \\<!-- <img src="media/comment.png"> -->
+        \\![post-same-line](media/active.png)
+        \\
+        \\> [imgref]: media/img.png
+        \\![use][imgref]
+        \\
+        \\> ![container-first][mix]
+        \\![active-first][mix]
+        \\[mix]: media/active.png
+        \\
+        \\![active-second][mix2]
+        \\> ![container-second][mix2]
+        \\[mix2]: media/active.png
+        \\
+    });
+
+    try run(io, gpa, .{ .export_dir = export_dir, .out_dir = out, .quiet = true });
+    var root = try Io.Dir.cwd().openDir(io, out, .{});
+    defer root.close(io);
+    try std.testing.expect(pathExists(io, root, "content/Page.assets/media/active.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Page.assets/media/inactive.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Page.assets/media/comment.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Page.assets/media/img.png"));
+
+    const page = try readFileAlloc(io, root, "content/Page.md", gpa);
+    defer gpa.free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "> ![qinactive](media/inactive.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![qactive](Page.assets/media/active.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "  > ![indent-inactive](media/inactive.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![indent-active](Page.assets/media/active.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<img src=\"media/comment.png\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![post-comment](Page.assets/media/active.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![post-same-line](Page.assets/media/active.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "[mix]: Page.assets/media/active.png") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "[mix2]: Page.assets/media/active.png") != null);
+
+    const report = try readFileAlloc(io, root, "report.json", gpa);
+    defer gpa.free(report);
+    try std.testing.expect(std.mem.indexOf(u8, report, "html_comment: commented reference left unchanged") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "unsupported_container: container-context reference left unchanged") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"![active-first][mix]\"") == null); // definitions carry rewrite evidence
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"[mix]: media/active.png") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"![container-first][mix]\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"![container-second][mix2]\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "[imgref]: media/img.png") != null);
 }

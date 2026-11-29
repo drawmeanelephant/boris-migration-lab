@@ -472,6 +472,8 @@ pub const MarkdownProtection = enum {
     unsupported_container,
     /// Line indented as a code block. Never copy or rewrite these hits.
     indented_code,
+    /// Inside an HTML comment. Never copy or rewrite these hits.
+    html_comment,
 };
 
 pub const MarkdownReferenceKind = enum {
@@ -480,6 +482,7 @@ pub const MarkdownReferenceKind = enum {
     markdown_inline_link,
     markdown_inline_image,
     markdown_reference_definition,
+    markdown_reference_usage,
     html_img,
 };
 
@@ -616,6 +619,7 @@ const ContainerFenceOpen = struct {
     fence: FenceOpen,
     prefix: []const u8,
     uses_blockquote: bool,
+    quote_count: usize,
 };
 
 fn parseContainerFenceOpening(line: []const u8) ?ContainerFenceOpen {
@@ -623,17 +627,37 @@ fn parseContainerFenceOpening(line: []const u8) ?ContainerFenceOpen {
     if (prefix_len == 0 or prefix_len >= line.len) return null;
     const fence = parseFenceOpening(line[prefix_len..]) orelse return null;
     const prefix = line[0..prefix_len];
+    var quote_count: usize = 0;
+    for (prefix) |c| {
+        if (c == '>') quote_count += 1;
+    }
     return .{
         .fence = fence,
         .prefix = prefix,
-        .uses_blockquote = std.mem.indexOfScalar(u8, prefix, '>') != null,
+        .uses_blockquote = quote_count > 0,
+        .quote_count = quote_count,
     };
 }
 
 fn isValidContainerFenceClosing(line: []const u8, open: ContainerFenceOpen) bool {
     if (open.uses_blockquote) {
-        if (!std.mem.startsWith(u8, line, open.prefix)) return false;
-        return isFenceClosing(line[open.prefix.len..], open.fence);
+        // Parse blockquote markers structurally: up to three leading spaces,
+        // repeated `>` markers, and at most one optional space after each.
+        var pos: usize = 0;
+        var leading: usize = 0;
+        while (pos < line.len and line[pos] == ' ' and leading <= 3) {
+            pos += 1;
+            leading += 1;
+        }
+        if (leading > 3) return false;
+        var count: usize = 0;
+        while (pos < line.len and line[pos] == '>') {
+            count += 1;
+            pos += 1;
+            if (pos < line.len and line[pos] == ' ') pos += 1;
+        }
+        if (count != open.quote_count) return false;
+        return isFenceClosing(line[pos..], open.fence);
     }
     // A bare list closing fence must be indented into the same list item. A
     // fresh marker or an under-indented line is not proof of closure for this
@@ -720,6 +744,17 @@ fn scanMarkdownProtectionMap(allocator: std.mem.Allocator, body: []const u8) ![]
             markProtection(map, line_start, raw_end, .indented_code);
         }
         line_start = raw_end;
+    }
+
+    // HTML comments are inactive regardless of the line-oriented forms above.
+    // This is conservative importer lexing: an unterminated comment protects
+    // the remainder rather than allowing media-looking bytes to copy.
+    var comment_pos: usize = 0;
+    while (std.mem.indexOfPos(u8, body, comment_pos, "<!--")) |open_pos| {
+        const close_pos = std.mem.indexOfPos(u8, body, open_pos + 4, "-->") orelse body.len;
+        markProtection(map, open_pos, @min(close_pos + (if (close_pos < body.len) @as(usize, 3) else 0), body.len), .html_comment);
+        if (close_pos >= body.len) break;
+        comment_pos = close_pos + 3;
     }
 
     var i: usize = 0;
@@ -1089,6 +1124,12 @@ const ReferenceDefinitionParse = struct {
 };
 
 fn parseReferenceDefinitionLine(body: []const u8, line_start: usize, line_end: usize) ?ReferenceDefinitionParse {
+    if (line_start < line_end) {
+        const prefix = containerPrefixLen(body[line_start..line_end]);
+        if (prefix > 0 and line_start + prefix < line_end) {
+            return parseReferenceDefinitionLine(body, line_start + prefix, line_end);
+        }
+    }
     var pos = line_start;
     var indent: usize = 0;
     while (pos < line_end and body[pos] == ' ' and indent < 4) {
@@ -1169,9 +1210,27 @@ pub fn scanMarkdownReferences(allocator: std.mem.Allocator, body: []const u8, op
                 if (parsed.reference_label) |label| {
                     if ((prot == .active or prot == .unsupported_container) and options.include_reference_definitions) {
                         const normalized = try normalizeReferenceLabel(label_allocator, label);
-                        if (normalized.len > 0 and usedLabelContains(used_reference_labels.items, normalized) == null) {
-                            try used_reference_labels.append(label_allocator, .{ .normalized = normalized, .protection = prot });
+                        if (normalized.len > 0) {
+                            if (usedLabelContains(used_reference_labels.items, normalized) == null) {
+                                try used_reference_labels.append(label_allocator, .{ .normalized = normalized, .protection = prot });
+                            } else if (prot == .active) {
+                                for (used_reference_labels.items) |*used| {
+                                    if (std.mem.eql(u8, used.normalized, normalized)) used.protection = .active;
+                                }
+                            }
                         }
+                    }
+                    if (prot == .unsupported_container) {
+                        try hits.append(allocator, .{
+                            .kind = .markdown_reference_usage,
+                            .start = i,
+                            .end = parsed.consumed_end,
+                            .target_start = i,
+                            .target_end = i,
+                            .target = body[i..i],
+                            .protection = prot,
+                            .text = label,
+                        });
                     }
                 } else if (options.include_markdown_inline_images) {
                     try hits.append(allocator, parsed.hit.?);
@@ -1183,9 +1242,27 @@ pub fn scanMarkdownReferences(allocator: std.mem.Allocator, body: []const u8, op
                 if (parsed.reference_label) |label| {
                     if ((prot == .active or prot == .unsupported_container) and options.include_reference_definitions) {
                         const normalized = try normalizeReferenceLabel(label_allocator, label);
-                        if (normalized.len > 0 and usedLabelContains(used_reference_labels.items, normalized) == null) {
-                            try used_reference_labels.append(label_allocator, .{ .normalized = normalized, .protection = prot });
+                        if (normalized.len > 0) {
+                            if (usedLabelContains(used_reference_labels.items, normalized) == null) {
+                                try used_reference_labels.append(label_allocator, .{ .normalized = normalized, .protection = prot });
+                            } else if (prot == .active) {
+                                for (used_reference_labels.items) |*used| {
+                                    if (std.mem.eql(u8, used.normalized, normalized)) used.protection = .active;
+                                }
+                            }
                         }
+                    }
+                    if (prot == .unsupported_container) {
+                        try hits.append(allocator, .{
+                            .kind = .markdown_reference_usage,
+                            .start = i,
+                            .end = parsed.consumed_end,
+                            .target_start = i,
+                            .target_end = i,
+                            .target = body[i..i],
+                            .protection = prot,
+                            .text = label,
+                        });
                     }
                 } else if (options.include_markdown_inline_links) {
                     try hits.append(allocator, parsed.hit.?);
@@ -1240,6 +1317,7 @@ pub const LocalMediaHitKind = enum {
     markdown_inline_link,
     markdown_inline_image,
     markdown_reference_definition,
+    markdown_reference_usage,
     html_img,
 };
 
@@ -1269,6 +1347,7 @@ pub fn scanLocalMediaReferences(allocator: std.mem.Allocator, body: []const u8, 
             .markdown_inline_link => .markdown_inline_link,
             .markdown_inline_image => .markdown_inline_image,
             .markdown_reference_definition => .markdown_reference_definition,
+            .markdown_reference_usage => .markdown_reference_usage,
             .html_img => .html_img,
             else => continue,
         };
@@ -1472,6 +1551,31 @@ test "markdown scanner protection matrix covers fences inline code and false ski
             .input = "    ![x](indented.png)\n![x](active.png)",
             .active_targets = "active.png",
             .protected_targets = "indented.png",
+        },
+        .{
+            .input = "> ```markdown\n> ![x](quote-fenced.png)\n>```\n![x](quote-active.png)",
+            .active_targets = "quote-active.png",
+            .protected_targets = "quote-fenced.png",
+        },
+        .{
+            .input = "  > ```\n  > ![x](indent-fenced.png)\n  > ```\n![x](indent-active.png)",
+            .active_targets = "indent-active.png",
+            .protected_targets = "indent-fenced.png",
+        },
+        .{
+            .input = "> ```\n> ![x](bad-fenced.png)\n```\n![x](bad-after.png)",
+            .active_targets = "",
+            .protected_targets = "bad-fenced.png;bad-after.png",
+        },
+        .{
+            .input = "<!--\n![x](commented.png)\n<img src=\"comment-html.png\">\n-->\n![x](after-comment.png)",
+            .active_targets = "after-comment.png",
+            .protected_targets = "commented.png;comment-html.png",
+        },
+        .{
+            .input = "<!-- ![x](same-comment.png) -->\n![x](same-active.png)",
+            .active_targets = "same-active.png",
+            .protected_targets = "same-comment.png",
         },
     };
 

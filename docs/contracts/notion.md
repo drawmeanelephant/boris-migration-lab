@@ -119,7 +119,7 @@ frontmatter.
 
 Inline Markdown links and images, reference-style image definitions, and HTML
 `<img src>` references are scanned by the shared `page_assets.zig` lexer. The
-lexer handles backtick/tilde fenced code, variable-length closing fences, conservative indented-code protection, uncertain blockquote/list-container protection, and
+lexer handles backtick/tilde fenced code, variable-length closing fences, conservative indented-code protection, uncertain blockquote/list-container protection, multiline HTML-comment protection, and
 exact-length inline code spans; protected forms are never rewritten or copied,
 while unclosed backtick runs cannot suppress later active references. External
 and special targets are left unchanged. Local targets use shared path-style

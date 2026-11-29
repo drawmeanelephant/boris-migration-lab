@@ -85,7 +85,7 @@ exact vault path/stem, exact mapped entity ID, a sanitized ID, path-suffix
 matches, and unique basename/last-segment matches. Multiple matches are
 ambiguous; no match is unresolved. Templater / `${…}` / `<%…%>` wiki targets
 are separated from ordinary missing links and remain raw. Link-like text in
-fenced code is left untouched. Wiki and Markdown/HTML media scanning uses the shared `page_assets.zig` lexer, including tilde fences, inline code spans, conservative indented-code protection, and uncertain blockquote/list-container protection. Protected or uncertain forms are never copied or rewritten; container uncertainty is recorded as `unsupported_container` human-review evidence rather than `skipped_fence`.
+fenced code is left untouched. Wiki and Markdown/HTML media scanning uses the shared `page_assets.zig` lexer, including tilde fences, inline code spans, conservative indented-code protection, and uncertain blockquote/list-container protection, multiline HTML-comment protection. Protected or uncertain forms are never copied or rewritten; container uncertainty is recorded as `unsupported_container` human-review evidence rather than `skipped_fence`.
 
 The scanner handles single-line `[[…]]` and `![[…]]` forms, aliases, heading
 or block fragments, and numeric embed-size parameters. Heading and block
