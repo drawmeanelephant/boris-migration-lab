@@ -393,10 +393,18 @@ pub const InterpretedReference = struct {
 pub fn interpretReference(allocator: std.mem.Allocator, raw: []const u8) !InterpretedReference {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     const decoded = try percentDecodeAlloc(allocator, trimmed);
+    var class = classifyReferenceTarget(trimmed);
+    if (class == .local_path) {
+        // Encoded bytes are filename data rather than URI delimiters/scheme
+        // syntax, but decoded absolute or Windows-separator spellings remain
+        // unsafe path forms and must not be laundered through percent encoding.
+        if (decoded.len > 0 and decoded[0] == '/') class = .unsafe_absolute;
+        if (std.mem.indexOfScalar(u8, decoded, '\\') != null) class = .unsafe_windows_separator;
+    }
     return .{
         .raw = trimmed,
         .decoded = decoded,
-        .class = classifyReferenceTarget(decoded),
+        .class = class,
         .has_raw_query = std.mem.indexOfScalar(u8, trimmed, '?') != null,
         .has_raw_fragment = std.mem.indexOfScalar(u8, trimmed, '#') != null,
         .traversal_shaped = isTraversalShapedTarget(decoded),
@@ -604,10 +612,37 @@ fn containerPrefixLen(line: []const u8) usize {
     return if (consumed_any) pos else 0;
 }
 
-fn parseContainerFenceOpening(line: []const u8) ?FenceOpen {
-    const prefix = containerPrefixLen(line);
-    if (prefix == 0 or prefix >= line.len) return null;
-    return parseFenceOpening(line[prefix..]);
+const ContainerFenceOpen = struct {
+    fence: FenceOpen,
+    prefix: []const u8,
+    uses_blockquote: bool,
+};
+
+fn parseContainerFenceOpening(line: []const u8) ?ContainerFenceOpen {
+    const prefix_len = containerPrefixLen(line);
+    if (prefix_len == 0 or prefix_len >= line.len) return null;
+    const fence = parseFenceOpening(line[prefix_len..]) orelse return null;
+    const prefix = line[0..prefix_len];
+    return .{
+        .fence = fence,
+        .prefix = prefix,
+        .uses_blockquote = std.mem.indexOfScalar(u8, prefix, '>') != null,
+    };
+}
+
+fn isValidContainerFenceClosing(line: []const u8, open: ContainerFenceOpen) bool {
+    if (open.uses_blockquote) {
+        if (!std.mem.startsWith(u8, line, open.prefix)) return false;
+        return isFenceClosing(line[open.prefix.len..], open.fence);
+    }
+    // A bare list closing fence must be indented into the same list item. A
+    // fresh marker or an under-indented line is not proof of closure for this
+    // conservative importer, so the region remains uncertain/protected.
+    if (line.len < open.prefix.len) return false;
+    for (line[0..open.prefix.len]) |c| {
+        if (c != ' ') return false;
+    }
+    return isFenceClosing(line[open.prefix.len..], open.fence);
 }
 
 fn isIndentedCodeLine(line: []const u8) bool {
@@ -652,7 +687,7 @@ fn scanMarkdownProtectionMap(allocator: std.mem.Allocator, body: []const u8) ![]
     for (map) |*cell| cell.* = .active;
 
     var open_fence: ?FenceOpen = null;
-    var open_container_fence: ?FenceOpen = null;
+    var open_container_fence: ?ContainerFenceOpen = null;
     var line_start: usize = 0;
     while (line_start < body.len) {
         var line_end = line_start;
@@ -660,14 +695,13 @@ fn scanMarkdownProtectionMap(allocator: std.mem.Allocator, body: []const u8) ![]
         const raw_end = if (line_end < body.len) line_end + 1 else line_end;
         const line = body[line_start..line_end];
         const container_prefix = containerPrefixLen(line);
-        const container_stripped = if (container_prefix < line.len) line[container_prefix..] else line[line.len..];
 
         if (open_container_fence) |open| {
             markProtection(map, line_start, raw_end, .unsupported_container);
-            // Accept either an explicitly container-prefixed closer or the
-            // indentation-only closer used by simple list items. If the form is
-            // ambiguous, remaining protected is the safe outcome.
-            if (isFenceClosing(line, open) or isFenceClosing(container_stripped, open)) open_container_fence = null;
+            // Accept only a closer valid in the same container context as the
+            // opener. Under-indented or unprefixed fence-looking lines do not
+            // close the uncertain region conservatively.
+            if (isValidContainerFenceClosing(line, open)) open_container_fence = null;
         } else if (open_fence) |open| {
             markProtection(map, line_start, raw_end, .fenced_code);
             if (isFenceClosing(line, open)) open_fence = null;
@@ -946,6 +980,10 @@ fn parseMarkdownInlineOrReferenceUsage(body: []const u8, start: usize, is_image:
     const text = body[text_open..close];
     const after = close + 1;
 
+    // A label immediately followed by a colon is a reference definition, not
+    // a shortcut reference usage; otherwise every definition would use itself.
+    if (!is_image and after < body.len and body[after] == ':') return null;
+
     if (after < body.len and body[after] == '(') {
         if (parseInlineTarget(body, after)) |parsed| {
             return .{
@@ -966,7 +1004,6 @@ fn parseMarkdownInlineOrReferenceUsage(body: []const u8, start: usize, is_image:
         return null;
     }
 
-    if (!is_image) return null;
     var label: []const u8 = text;
     var consumed_end = after;
     if (after < body.len and body[after] == '[') {
@@ -1079,7 +1116,8 @@ fn parseReferenceDefinitionLine(body: []const u8, line_start: usize, line_end: u
         while (end < te and body[end] != ' ' and body[end] != '\t') end += 1;
         te = end;
     }
-    if (te <= ts) return null;
+    // Angle-empty definitions are valid scan hits so they produce explicit
+    // non-local evidence instead of disappearing.
     return .{ .label = body[pos + 1 .. label_close], .target_start = ts, .target_end = te };
 }
 
@@ -1087,6 +1125,18 @@ fn parseReferenceDefinitionLine(body: []const u8, line_start: usize, line_end: u
 /// Inactive hits inside fenced or inline code are retained with a protection
 /// tag so callers can preserve the existing audit evidence, but callers must
 /// never rewrite or copy for a non-active hit.
+const UsedReferenceLabel = struct {
+    normalized: []const u8,
+    protection: MarkdownProtection,
+};
+
+fn usedLabelContains(labels: []const UsedReferenceLabel, wanted: []const u8) ?MarkdownProtection {
+    for (labels) |label| {
+        if (std.mem.eql(u8, label.normalized, wanted)) return label.protection;
+    }
+    return null;
+}
+
 pub fn scanMarkdownReferences(allocator: std.mem.Allocator, body: []const u8, options: MarkdownScanOptions) ![]MarkdownReferenceHit {
     const protection = try scanMarkdownProtectionMap(allocator, body);
     defer allocator.free(protection);
@@ -1094,7 +1144,7 @@ pub fn scanMarkdownReferences(allocator: std.mem.Allocator, body: []const u8, op
     var label_arena_state = std.heap.ArenaAllocator.init(allocator);
     defer label_arena_state.deinit();
     const label_allocator = label_arena_state.allocator();
-    var used_reference_labels: std.ArrayList([]const u8) = .empty;
+    var used_reference_labels: std.ArrayList(UsedReferenceLabel) = .empty;
 
     var hits: std.ArrayList(MarkdownReferenceHit) = .empty;
     errdefer hits.deinit(allocator);
@@ -1117,10 +1167,10 @@ pub fn scanMarkdownReferences(allocator: std.mem.Allocator, body: []const u8, op
         } else if (i + 1 < body.len and body[i] == '!' and body[i + 1] == '[') {
             if (parseMarkdownInlineOrReferenceUsage(body, i, true, protection)) |parsed| {
                 if (parsed.reference_label) |label| {
-                    if (prot == .active and options.include_reference_definitions) {
+                    if ((prot == .active or prot == .unsupported_container) and options.include_reference_definitions) {
                         const normalized = try normalizeReferenceLabel(label_allocator, label);
-                        if (normalized.len > 0 and !labelListContains(used_reference_labels.items, normalized)) {
-                            try used_reference_labels.append(label_allocator, normalized);
+                        if (normalized.len > 0 and usedLabelContains(used_reference_labels.items, normalized) == null) {
+                            try used_reference_labels.append(label_allocator, .{ .normalized = normalized, .protection = prot });
                         }
                     }
                 } else if (options.include_markdown_inline_images) {
@@ -1128,9 +1178,16 @@ pub fn scanMarkdownReferences(allocator: std.mem.Allocator, body: []const u8, op
                 }
                 consumed = parsed.consumed_end;
             }
-        } else if (body[i] == '[') {
+        } else if (body[i] == '[' and (i == 0 or (body[i - 1] != '!' and body[i - 1] != ']'))) {
             if (parseMarkdownInlineOrReferenceUsage(body, i, false, protection)) |parsed| {
-                if (parsed.reference_label == null and options.include_markdown_inline_links) {
+                if (parsed.reference_label) |label| {
+                    if ((prot == .active or prot == .unsupported_container) and options.include_reference_definitions) {
+                        const normalized = try normalizeReferenceLabel(label_allocator, label);
+                        if (normalized.len > 0 and usedLabelContains(used_reference_labels.items, normalized) == null) {
+                            try used_reference_labels.append(label_allocator, .{ .normalized = normalized, .protection = prot });
+                        }
+                    }
+                } else if (options.include_markdown_inline_links) {
                     try hits.append(allocator, parsed.hit.?);
                 }
                 consumed = parsed.consumed_end;
@@ -1153,7 +1210,7 @@ pub fn scanMarkdownReferences(allocator: std.mem.Allocator, body: []const u8, op
             const raw_end = if (line_end < body.len) line_end + 1 else line_end;
             if (parseReferenceDefinitionLine(body, line_start, line_end)) |parsed| {
                 const normalized = try normalizeReferenceLabel(label_allocator, parsed.label);
-                if (labelListContains(used_reference_labels.items, normalized)) {
+                if (usedLabelContains(used_reference_labels.items, normalized)) |usage_protection| {
                     try hits.append(allocator, .{
                         .kind = .markdown_reference_definition,
                         .start = line_start,
@@ -1161,7 +1218,7 @@ pub fn scanMarkdownReferences(allocator: std.mem.Allocator, body: []const u8, op
                         .target_start = parsed.target_start,
                         .target_end = parsed.target_end,
                         .target = body[parsed.target_start..parsed.target_end],
-                        .protection = protection[line_start],
+                        .protection = if (usage_protection == .unsupported_container) .unsupported_container else protection[line_start],
                     });
                 }
             }
@@ -1290,6 +1347,20 @@ test "scanLocalMediaReferences finds inline, reference, and HTML image targets" 
     try std.testing.expectEqualStrings("assets/three.png", hits[2].target);
     try std.testing.expectEqualStrings("assets/four.png", hits[3].target);
     try std.testing.expect(hits[4].protection != .active);
+}
+
+test "percent encoded hash and query remain local filename bytes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const hash_ref = try interpretReference(a, "%23hash.png");
+    try std.testing.expectEqual(ReferenceClass.local_path, hash_ref.class);
+    try std.testing.expectEqualStrings("#hash.png", hash_ref.decoded);
+    try std.testing.expect(!hash_ref.has_raw_fragment);
+    const query_ref = try interpretReference(a, "%3Fquery.png");
+    try std.testing.expectEqual(ReferenceClass.local_path, query_ref.class);
+    try std.testing.expectEqualStrings("?query.png", query_ref.decoded);
+    try std.testing.expect(!query_ref.has_raw_query);
 }
 
 test "reference interpretation classification and decoding matrix" {

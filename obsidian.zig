@@ -2973,6 +2973,8 @@ test "fixture: obsidian external schemes and drive references never resolve by b
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/Attachments/evil.png", .data = "evil" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/Attachments/proto.png", .data = "proto" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/Attachments/doc.pdf", .data = "pdf" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/Attachments/#hash.png", .data = "hash" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/Attachments/?query.png", .data = "query" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/win.ini", .data = "drive" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/Notes/Page.md", .data =
         \\# Page
@@ -2988,8 +2990,16 @@ test "fixture: obsidian external schemes and drive references never resolve by b
         \\Empty: ![]()
         \\Angle empty: ![x](<>)
         \\HTML empty: <img src="">
+        \\Hash percent: ![hash](Attachments/%23hash.png)
+        \\Query percent: ![query](Attachments/%3Fquery.png)
+        \\Doc ref full: [doc][docref]
+        \\Doc ref collapsed: [docref][]
+        \\Doc ref shortcut: [docref]
+        \\Empty ref image: ![er][er]
         \\
         \\[blob]: BLOB:evil.png
+        \\[docref]: Attachments/doc.pdf
+        \\[er]: <>
         \\
     });
 
@@ -3016,6 +3026,16 @@ test "fixture: obsidian external schemes and drive references never resolve by b
     defer gpa.free(boundary_report);
     try std.testing.expect(std.mem.indexOf(u8, boundary_report, "external, empty, or non-local media reference left unchanged") != null);
     try std.testing.expect(std.mem.indexOf(u8, boundary_report, "attachment wiki link rewritten to page-local Markdown link") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![hash](Page.assets/Attachments/hash.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![query](Page.assets/Attachments/query.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "[docref]: Page.assets/Attachments/doc.pdf") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "[er]: <>") != null);
+    const hash_bytes = try readFileAlloc(io, root, "content/Notes/Page.assets/Attachments/hash.png", gpa);
+    defer gpa.free(hash_bytes);
+    try std.testing.expectEqualStrings("hash", hash_bytes);
+    const query_bytes = try readFileAlloc(io, root, "content/Notes/Page.assets/Attachments/query.png", gpa);
+    defer gpa.free(query_bytes);
+    try std.testing.expectEqualStrings("query", query_bytes);
     try std.testing.expect(!pathExists(io, root, "content/Notes/Page.assets/Attachments/evil.png"));
     try std.testing.expect(!pathExists(io, root, "content/Notes/Page.assets/Attachments/proto.png"));
     try std.testing.expect(!pathExists(io, root, "content/Notes/Page.assets/win.ini"));
