@@ -1003,7 +1003,10 @@ fn rewriteLocalMediaForms(
         const raw = body[hit.start..hit.end];
         if (hit.protection != .active) {
             try out.appendSlice(retain, raw);
-            if (hit.protection == .duplicate_definition) {
+            if (hit.protection == .invalid_definition) {
+                class = ConversionClass.worse(class, .human_review);
+                try appendLocalMediaFinding(retain, page_links, page_export_path, raw, .unresolved, null, "invalid_reference_definition: unsupported or malformed definition left unchanged");
+            } else if (hit.protection == .duplicate_definition) {
                 class = ConversionClass.worse(class, .human_review);
                 try appendLocalMediaFinding(retain, page_links, page_export_path, raw, .unresolved, null, "duplicate_reference_definition: overridden later definition left unchanged");
             } else if (hit.protection == .unsupported_container or hit.protection == .html_comment) {
@@ -2766,6 +2769,10 @@ test "fixture: notion conservative scanner adversarial matrix" {
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/trailing.png", .data = "wrong" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/trailing.png ", .data = "right" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/dead.png", .data = "dead" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/dead2.png", .data = "dead2" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/dead3.png", .data = "dead3" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/#hash.png", .data = "hashcorrect" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/?query.png", .data = "querycorrect" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/Page.md", .data =
         \\# Page
         \\
@@ -2811,6 +2818,32 @@ test "fixture: notion conservative scanner adversarial matrix" {
         \\<!-- ![samec][samec] -->
         \\<!-- [samec]: media/comment.png -->
         \\
+        \\![hash-root](%23hash.png)
+        \\![query-root](%3Fquery.png)
+        \\
+        \\```markdown
+        \\<!--
+        \\![fence-comment](media/dead3.png)
+        \\-->
+        \\```
+        \\![after-code-comment](media/active.png)
+        \\
+        \\![baduse][bad]
+        \\[bad]: media/dead.png trailing-garbage
+        \\[bad]: media/active.png
+        \\
+        \\![multiuse][multi]
+        \\[multi]:
+        \\  media/dead2.png
+        \\
+        \\```markdown
+        \\![fencedpair][fp]
+        \\[fp]: media/dead2.png
+        \\```
+        \\
+        \\    ![indentedpair][ip]
+        \\    [ip]: media/dead3.png
+        \\
     });
 
     try run(io, gpa, .{ .export_dir = export_dir, .out_dir = out, .quiet = true });
@@ -2847,10 +2880,31 @@ test "fixture: notion conservative scanner adversarial matrix" {
     try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"![crefu][cref]\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"[cref]: media/comment.png") != null);
     try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"![samec][samec]\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "invalid_reference_definition: unsupported or malformed definition left unchanged") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"[bad]: media/dead.png trailing-garbage") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"[multi]:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"![fencedpair][fp]\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"[fp]: media/dead2.png") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"![indentedpair][ip]\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"    [ip]: media/dead3.png") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"![after-code-comment](media/active.png)\"") != null);
 
     const trailing = try readFileAlloc(io, root, "content/Page.assets/media/trailing.png", gpa);
     defer gpa.free(trailing);
     try std.testing.expectEqualStrings("right", trailing);
     try std.testing.expect(std.mem.indexOf(u8, page, "[dup]: Page.assets/media/active.png") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "[dup]: media/dead.png") != null);
+    try std.testing.expect(!pathExists(io, root, "content/Page.assets/media/dead2.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Page.assets/media/dead3.png"));
+    const hash_bytes = try readFileAlloc(io, root, "content/Page.assets/hash.png", gpa);
+    defer gpa.free(hash_bytes);
+    try std.testing.expectEqualStrings("hashcorrect", hash_bytes);
+    const query_bytes = try readFileAlloc(io, root, "content/Page.assets/query.png", gpa);
+    defer gpa.free(query_bytes);
+    try std.testing.expectEqualStrings("querycorrect", query_bytes);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![hash-root](Page.assets/hash.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![query-root](Page.assets/query.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "[bad]: media/dead.png trailing-garbage") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "[bad]: Page.assets/media/active.png") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![after-code-comment](Page.assets/media/active.png)") != null);
 }

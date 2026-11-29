@@ -42,18 +42,26 @@ media may not.
   copy and no rewrite.
 
   HTML comments are inactive regions from `<!--` through `-->`, including
-  multiline comments. Commented HTML, Markdown, reference-style, and Obsidian
-  wiki media forms are never copied or rewritten; they produce precise
-  `html_comment` evidence where scanned. An unterminated comment
-  conservatively protects the rest of the input. Container-prefixed reference
-  definitions are recognized as unsupported evidence rather than zero-hit
-  holes. When one reference label is used both actively and in an unsupported
-  container, active definition resolution is order-independent and the
-  container use is separate explicit unsupported evidence. Only the effective
-  first definition for a label may copy or rewrite; later overridden
-  definitions remain raw with `duplicate_reference_definition` evidence and
-  never copy dead target bytes. Whitespace inside angle-bracket destinations
-  is significant filename data rather than disposable syntax whitespace.
+  multiline comments, but only when the opener occurs in active Markdown:
+  fenced, indented, and inline code recognition wins first, so comment markup
+  inside code remains literal code text. Commented HTML, Markdown,
+  reference-style, and Obsidian wiki media forms are never copied or
+  rewritten; they produce precise `html_comment` evidence where scanned. An
+  unterminated active comment conservatively protects the rest of the input.
+  Container-prefixed reference definitions are recognized as unsupported
+  evidence rather than zero-hit holes. When one reference label is used both
+  actively and in an unsupported container, active definition resolution is
+  order-independent and the container use is separate explicit unsupported
+  evidence. Only the effective first valid definition for a label may copy or
+  rewrite; later overridden definitions remain raw with
+  `duplicate_reference_definition` evidence and never copy dead target bytes.
+  Definition lines with trailing garbage, unsupported titles, missing
+  destinations, or multiline destinations are not effective definitions; they
+  remain raw with `invalid_reference_definition` evidence and do not suppress
+  a later valid definition. Complete reference-style pairs inside protected
+  code/comment contexts produce protected-context evidence rather than
+  disappearing. Whitespace inside angle-bracket destinations is significant
+  filename data rather than disposable syntax whitespace.
 
   Empty inline/HTML destinations are explicit non-local
   evidence instead of zero-hit pass-through. External, protocol-relative,
@@ -74,7 +82,7 @@ media may not.
   normalized in-root matches win before any documented basename fallback. Raw
   query or fragment delimiters on local references are unsupported and remain
   raw with explicit evidence; percent-encoded `%3F`/`%23` are filename data,
-  not delimiters.
+  not delimiters, and are not reclassified as delimiters after decoding.
 - Shape within-tree names with the shared Boris-safe asset filename sanitizer.
   Resolve case-insensitive name collisions and file/directory prefix collisions
   deterministically within each page; collisions are review evidence.

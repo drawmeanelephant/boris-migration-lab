@@ -1068,7 +1068,11 @@ fn rewriteLocalMediaForms(
 
         if (hit.protection != .active) {
             try out.appendSlice(allocator, raw);
-            if (hit.protection == .duplicate_definition) {
+            if (hit.protection == .invalid_definition) {
+                class = ConversionClass.worse(class, .human_review);
+                try appendMediaRewriteFinding(allocator, findings, source_path, raw, target, .unresolved, null, "invalid_reference_definition: unsupported or malformed definition left unchanged");
+                try hazards.append(allocator, .{ .kind = .unresolved_link, .source_path = source_path, .detail = try allocator.dupe(u8, raw) });
+            } else if (hit.protection == .duplicate_definition) {
                 class = ConversionClass.worse(class, .human_review);
                 try appendMediaRewriteFinding(allocator, findings, source_path, raw, target, .unresolved, null, "duplicate_reference_definition: overridden later definition left unchanged");
                 try hazards.append(allocator, .{ .kind = .unresolved_link, .source_path = source_path, .detail = try allocator.dupe(u8, raw) });
@@ -3138,4 +3142,50 @@ test "fixture: obsidian comments protect wiki and media forms" {
     const report = try readFileAlloc(io, root, "report.json", gpa);
     defer gpa.free(report);
     try std.testing.expect(std.mem.indexOf(u8, report, "html_comment: commented reference left unchanged") != null);
+}
+
+test "fixture: obsidian percent encoded leading delimiters resolve exact root files" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const vault = "fixtures/.test-obsidian-percent-root-delimiters";
+    const out = "fixtures/.test-obsidian-percent-root-delimiters-out";
+    Io.Dir.cwd().deleteTree(io, vault) catch {};
+    Io.Dir.cwd().deleteTree(io, out) catch {};
+    defer Io.Dir.cwd().deleteTree(io, vault) catch {};
+    defer Io.Dir.cwd().deleteTree(io, out) catch {};
+
+    try Io.Dir.cwd().createDirPath(io, vault ++ "/Notes");
+    try Io.Dir.cwd().createDirPath(io, vault ++ "/A");
+    try Io.Dir.cwd().createDirPath(io, vault ++ "/B");
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/#hash.png", .data = "hash-exact" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/A/#hash.png", .data = "hash-wrong-a" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/B/#hash.png", .data = "hash-wrong-b" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/?query.png", .data = "query-exact" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/A/?query.png", .data = "query-wrong-a" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/B/?query.png", .data = "query-wrong-b" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/Notes/Page.md", .data =
+        \\# Page
+        \\
+        \\![h](%23hash.png)
+        \\![q](%3Fquery.png)
+        \\
+    });
+
+    try run(io, gpa, .{ .vault_dir = vault, .out_dir = out, .quiet = true });
+    var root = try Io.Dir.cwd().openDir(io, out, .{});
+    defer root.close(io);
+    const hash = try readFileAlloc(io, root, "content/Notes/Page.assets/hash.png", gpa);
+    defer gpa.free(hash);
+    try std.testing.expectEqualStrings("hash-exact", hash);
+    const query = try readFileAlloc(io, root, "content/Notes/Page.assets/query.png", gpa);
+    defer gpa.free(query);
+    try std.testing.expectEqualStrings("query-exact", query);
+    const page = try readFileAlloc(io, root, "content/Notes/Page.md", gpa);
+    defer gpa.free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![h](Page.assets/hash.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![q](Page.assets/query.png)") != null);
+    const report = try readFileAlloc(io, root, "report.json", gpa);
+    defer gpa.free(report);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"status\": \"ambiguous\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"status\": \"unresolved\"") == null);
 }
