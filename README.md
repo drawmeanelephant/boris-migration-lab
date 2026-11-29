@@ -8,7 +8,7 @@ Standalone **migration laboratory** for bringing existing sites into Boris.
 | **astro-import-plan** | Explicit Astro plain-Markdown content root | Read-only source snapshot + deterministic proposed-action plan |
 | **astro-import-apply** | Reviewed Slice A plan + adjacent snapshot | Atomic first publication to a new Boris source tree |
 | **wordpress** | WordPress WXR/XML + optional local media | Boris-ready Markdown under `content/` + review reports |
-| **instagram** | Unpacked Instagram data-download (Takeout) | Boris Markdown + generated theme assets + reports |
+| **instagram** | Unpacked Instagram data-download (Takeout) | Boris Markdown with page-local media + generated theme shell + reports |
 | **obsidian** | Local Obsidian vault directory | Boris Markdown + attachments inventory + review reports |
 | **tinderbox-inventory** | Tinderbox `.tbx` XML document | Read-only `inventory.json` + `INVENTORY.md` |
 | **tinderbox** | Tinderbox `.tbx` XML document | Candidate Boris Markdown + conversion reports |
@@ -67,7 +67,7 @@ repository.
 | Mastodon format id | `boris-mastodon-migration-lab` |
 | Evernote ENEX format id | `boris-enex-migration-lab` |
 | Substack format id | `boris-substack-migration-lab` |
-| Schema | Instagram **`2`**; Astro/Obsidian/Notion/Filed/Starlight/Asset-filename/Theme-archaeology/Theme-materialize/Tinderbox/Hugo/Jekyll/Ghost/MkDocs/Mastodon/ENEX/Substack `1`; WordPress **`3`** |
+| Schema | Instagram **`3`**; Obsidian/Notion **`2`**; Astro/Filed/Starlight/Asset-filename/Theme-archaeology/Theme-materialize/Tinderbox/Hugo/Jekyll/Ghost/MkDocs/Mastodon/ENEX/Substack `1`; WordPress **`3`** |
 
 Companion author guide: [`docs/MIGRATION.md`](docs/MIGRATION.md).
 
@@ -942,8 +942,8 @@ local dogfood; keep upstream clones on `/tmp` only.
 ```text
 content/
   <entity-id>.md           # one file per discovered page (ids stripped from paths)
-media/
-  ...                      # copied local attachments (bytes unchanged)
+content/
+  ...                      # page-local `<stem>.assets/` media bytes
 report.json
 REPORT.md
 media_manifest.json        # deterministic source→output inventory
@@ -995,8 +995,8 @@ zig build run -- --mode=notion \
 ```text
 content/
   <entity-id>.md           # one file per vault note (path-mapped id)
-assets/
-  <vault-relative-path>    # inventoried local attachments (copied)
+content/
+  ...                      # page-local `<stem>.assets/` attachment bytes
 report.json
 REPORT.md
 attachments_manifest.json
@@ -1011,7 +1011,7 @@ attachments_manifest.json
 | Entity ids | Vault-relative path → wiki-safe id (spaces → `-`; case preserved) |
 | Wiki links | Rewrite `[[Note]]` / `[[Note\|alias]]` only when the target resolves **unambiguously** |
 | Embeds | Rewrite unambiguous `![[asset]]` to Markdown image/link; flatten unambiguous note embeds to `[[entity-id]]` |
-| Attachments | Copy/inventory into `assets/` + deterministic `attachments_manifest.json` |
+| Attachments | Copy referenced bytes page-locally (duplicating shared sources per page); unreferenced inventory is evidence-only in schema 2 `attachments_manifest.json` |
 | Review report | Unresolved, ambiguous, heading/block refs, Canvas, Dataview, plugin syntax, unsupported embeds |
 
 ### What phase-1 does **not** do
@@ -1159,7 +1159,6 @@ theme/
   layouts/main.html
   footer.html
   assets/css/site.css
-  assets/media/instagram/...   # copied source media with human public names (bytes unchanged)
 report.json
 REPORT.md
 media_manifest.json            # clean provenance for a later enrichment pass (no OCR)
@@ -1173,9 +1172,11 @@ control syntax are escaped, while validated `@mentions` and generated hashtag
 links are the only links injected by the transformer. Dates, media, and archive
 feed cards are human-readable; source paths and conversion evidence stay out of
 the visible page body.
-Present media is copied unchanged into `theme/assets/media/instagram/<kind>/…`
+Present media is copied unchanged into the owning page's `<stem>.assets/` tree
 with a deterministic human destination derived from the final record identity:
 `YYYY-MM-DD-caption-slug-01.jpg`, `-02`, and so on in source carousel order.
+Archive-trunk feed covers are deterministic second copies under
+`content/instagram.assets/`; post media is never theme-owned.
 Only lowercase `jpg`, `jpeg`, `png`, `gif`, `webp`, `mp4`, and `mov` extensions
 are accepted for public destinations. The original Instagram URI is retained in
 the manifest and hidden page provenance as audit evidence; it is never used as
@@ -1535,5 +1536,7 @@ Notion `report.json` top-level fields (stable order):
 format, schema_version, tool_version, source_export, summary,
 pages, links, hazards, media, unsupported_items, human_review
 ```
+
+Obsidian and Notion media manifests are schema 2; Instagram report/manifest schemas are 3/2 for the page-local media contract in [`docs/contracts/page-local-media.md`](docs/contracts/page-local-media.md).
 
 Bump `schema_version` if field meaning or required shape changes.
