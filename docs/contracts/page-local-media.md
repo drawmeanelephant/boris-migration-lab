@@ -20,10 +20,12 @@ media may not.
   Markdown inline links/images, full/collapsed/shortcut reference-style image
   definitions, and HTML `<img src>` references. The scanner recognizes backtick
   and tilde fenced code with variable-length closing fences plus exact-length
-  inline code spans. Protected code forms are evidence but are never rewritten
-  or copied; unclosed backtick runs are literal text and cannot suppress later
-  active references. This is deliberate importer lexing, not a claim of full
-  CommonMark coverage.
+  inline code spans. Inline code never crosses a blank-line paragraph
+  boundary, so an unclosed backtick in one paragraph cannot swallow supported
+  active media in a later paragraph. Protected code forms are evidence but are
+  never rewritten or copied; unclosed backtick runs are literal text and
+  cannot suppress later active references. This is deliberate importer
+  lexing, not a claim of full CommonMark coverage.
 
   Container-aware Markdown is intentionally conservative. Simple
   blockquote/list-prefixed fence-looking lines open an uncertain container
@@ -40,14 +42,18 @@ media may not.
   copy and no rewrite.
 
   HTML comments are inactive regions from `<!--` through `-->`, including
-  multiline comments. Commented HTML, Markdown, and Obsidian wiki media forms
-  are never copied or rewritten; they produce precise `html_comment` evidence
-  where scanned. An unterminated comment conservatively protects the rest of
-  the input. Container-prefixed reference definitions are recognized as
-  unsupported evidence rather than zero-hit holes. When one reference label
-  is used both actively and in an unsupported container, active definition
-  resolution is order-independent and the container use is separate explicit
-  unsupported evidence.
+  multiline comments. Commented HTML, Markdown, reference-style, and Obsidian
+  wiki media forms are never copied or rewritten; they produce precise
+  `html_comment` evidence where scanned. An unterminated comment
+  conservatively protects the rest of the input. Container-prefixed reference
+  definitions are recognized as unsupported evidence rather than zero-hit
+  holes. When one reference label is used both actively and in an unsupported
+  container, active definition resolution is order-independent and the
+  container use is separate explicit unsupported evidence. Only the effective
+  first definition for a label may copy or rewrite; later overridden
+  definitions remain raw with `duplicate_reference_definition` evidence and
+  never copy dead target bytes. Whitespace inside angle-bracket destinations
+  is significant filename data rather than disposable syntax whitespace.
 
   Empty inline/HTML destinations are explicit non-local
   evidence instead of zero-hit pass-through. External, protocol-relative,

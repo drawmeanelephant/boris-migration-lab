@@ -891,7 +891,7 @@ const Index = struct {
     }
 
     fn collectAttachBasename(self: *const Index, target: []const u8, buf: []*const AttachEntry) usize {
-        const t = trimSpace(target);
+        const t = target;
         var start: usize = 0;
         for (t, 0..) |c, i| {
             if (c == '/') start = i + 1;
@@ -983,7 +983,7 @@ fn resolveAttachmentTarget(
     target: []const u8,
     wiki_target: bool,
 ) !AttachmentResolution {
-    const t = trimSpace(target);
+    const t = target;
     if (t.len == 0) return .unresolved;
     const traversal_shaped = page_assets.isTraversalShapedTarget(t);
     const base_dir = if (wiki_target) "" else dirNameOf(source_path);
@@ -1068,7 +1068,11 @@ fn rewriteLocalMediaForms(
 
         if (hit.protection != .active) {
             try out.appendSlice(allocator, raw);
-            if (hit.protection == .unsupported_container or hit.protection == .html_comment) {
+            if (hit.protection == .duplicate_definition) {
+                class = ConversionClass.worse(class, .human_review);
+                try appendMediaRewriteFinding(allocator, findings, source_path, raw, target, .unresolved, null, "duplicate_reference_definition: overridden later definition left unchanged");
+                try hazards.append(allocator, .{ .kind = .unresolved_link, .source_path = source_path, .detail = try allocator.dupe(u8, raw) });
+            } else if (hit.protection == .unsupported_container or hit.protection == .html_comment) {
                 class = ConversionClass.worse(class, .human_review);
                 try appendMediaRewriteFinding(allocator, findings, source_path, raw, target, .unresolved, null, if (hit.protection == .html_comment) "html_comment: commented reference left unchanged" else "unsupported_container: container-context reference left unchanged");
                 try hazards.append(allocator, .{ .kind = .unresolved_link, .source_path = source_path, .detail = try allocator.dupe(u8, raw) });

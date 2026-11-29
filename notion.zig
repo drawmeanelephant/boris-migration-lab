@@ -310,7 +310,9 @@ pub fn relativeLink(allocator: std.mem.Allocator, from_file: []const u8, to_file
 
 /// Join dir + relative target without leaving the export root (.. rejected).
 pub fn resolveRelativePath(allocator: std.mem.Allocator, from_file: []const u8, target: []const u8) ![]u8 {
-    const t = trimSpace(target);
+    // Scanner forms remove incidental syntax whitespace before this point;
+    // remaining whitespace inside quoted/angle destinations is filename data.
+    const t = target;
     // Validate the user-supplied target before joining it to the page
     // directory. Otherwise a drive prefix or Windows separator could become a
     // harmless-looking nested segment and later resolve inside the export.
@@ -838,7 +840,7 @@ const Index = struct {
     }
 
     fn resolveMedia(self: *const Index, target_path: []const u8, allow_basename: bool) ResolveResult {
-        const t = trimSpace(target_path);
+        const t = target_path;
         if (t.len == 0) return .none;
         for (self.media) |*m| {
             if (std.mem.eql(u8, m.export_path, t)) return .{ .media = m };
@@ -861,7 +863,7 @@ const Index = struct {
 
     fn collectAmbiguousMedia(self: *const Index, target_path: []const u8, buf: []*const MediaEntry, allow_basename: bool) usize {
         if (!allow_basename) return 0;
-        const t = trimSpace(target_path);
+        const t = target_path;
         const want = basenameOf(t);
         var n: usize = 0;
         for (self.media) |*m| {
@@ -935,7 +937,7 @@ fn resolveMediaReferenceTarget(
     page_export_path: []const u8,
     target: []const u8,
 ) !MediaReferenceResolution {
-    const t = trimSpace(target);
+    const t = target;
     if (t.len == 0) return .unresolved;
     const traversal_shaped = page_assets.isTraversalShapedTarget(t);
     const normalized = resolveRelativePath(retain, page_export_path, t) catch |err| switch (err) {
@@ -1001,7 +1003,10 @@ fn rewriteLocalMediaForms(
         const raw = body[hit.start..hit.end];
         if (hit.protection != .active) {
             try out.appendSlice(retain, raw);
-            if (hit.protection == .unsupported_container or hit.protection == .html_comment) {
+            if (hit.protection == .duplicate_definition) {
+                class = ConversionClass.worse(class, .human_review);
+                try appendLocalMediaFinding(retain, page_links, page_export_path, raw, .unresolved, null, "duplicate_reference_definition: overridden later definition left unchanged");
+            } else if (hit.protection == .unsupported_container or hit.protection == .html_comment) {
                 class = ConversionClass.worse(class, .human_review);
                 try appendLocalMediaFinding(retain, page_links, page_export_path, raw, .unresolved, null, if (hit.protection == .html_comment) "html_comment: commented reference left unchanged" else "unsupported_container: container-context reference left unchanged");
             } else if (hit.protection == .indented_code) {
@@ -2758,6 +2763,9 @@ test "fixture: notion conservative scanner adversarial matrix" {
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/inactive.png", .data = "inactive" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/comment.png", .data = "comment" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/img.png", .data = "img" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/trailing.png", .data = "wrong" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/trailing.png ", .data = "right" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/dead.png", .data = "dead" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/Page.md", .data =
         \\# Page
         \\
@@ -2790,6 +2798,19 @@ test "fixture: notion conservative scanner adversarial matrix" {
         \\> ![container-second][mix2]
         \\[mix2]: media/active.png
         \\
+        \\![trail](<media/trailing.png >)
+        \\
+        \\![dupuse][dup]
+        \\[dup]: media/active.png
+        \\[dup]: media/dead.png
+        \\
+        \\<!--
+        \\![crefu][cref]
+        \\[cref]: media/comment.png
+        \\-->
+        \\<!-- ![samec][samec] -->
+        \\<!-- [samec]: media/comment.png -->
+        \\
     });
 
     try run(io, gpa, .{ .export_dir = export_dir, .out_dir = out, .quiet = true });
@@ -2799,6 +2820,7 @@ test "fixture: notion conservative scanner adversarial matrix" {
     try std.testing.expect(!pathExists(io, root, "content/Page.assets/media/inactive.png"));
     try std.testing.expect(!pathExists(io, root, "content/Page.assets/media/comment.png"));
     try std.testing.expect(!pathExists(io, root, "content/Page.assets/media/img.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Page.assets/media/dead.png"));
 
     const page = try readFileAlloc(io, root, "content/Page.md", gpa);
     defer gpa.free(page);
@@ -2821,4 +2843,14 @@ test "fixture: notion conservative scanner adversarial matrix" {
     try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"![container-first][mix]\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"![container-second][mix2]\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, report, "[imgref]: media/img.png") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "duplicate_reference_definition: overridden later definition left unchanged") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"![crefu][cref]\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"[cref]: media/comment.png") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"![samec][samec]\"") != null);
+
+    const trailing = try readFileAlloc(io, root, "content/Page.assets/media/trailing.png", gpa);
+    defer gpa.free(trailing);
+    try std.testing.expectEqualStrings("right", trailing);
+    try std.testing.expect(std.mem.indexOf(u8, page, "[dup]: Page.assets/media/active.png") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "[dup]: media/dead.png") != null);
 }
