@@ -13,18 +13,33 @@ media may not.
 - Copy referenced local media bytes unchanged. Never fetch network media and
   never mutate the source vault, export, or dump.
 - Rewrite generated Markdown/HTML references at emission time to the sibling
-  `<stem>.assets/…` form for the page that contains the reference. The common
-  covered forms are Obsidian wiki embeds, inline Markdown images,
-  reference-style image definitions, and HTML `<img src>` references; Notion
-  inline Markdown links/images use the existing inline-link pass, while
-  reference-style image definitions and HTML `<img src>` use the shared local
-  media pass.
-- Normalize local reference paths lexically before lookup. Valid internal
-  `.`/`..` segments may normalize to an in-root exact path, and exact
-  normalized in-root matches win before any documented basename fallback.
-  Absolute paths, drive-prefixed paths, Windows separators, and references
-  that escape the source root are refused. A traversal-shaped reference never
-  uses basename fallback.
+  `<stem>.assets/…` form for the page that contains the reference. Obsidian and
+  Notion delegate their mode-specific entry points to the shared reference
+  scanner in `page_assets.zig`; scanning and code-protection logic is not
+  duplicated in either mode. Covered forms are Obsidian wiki links/embeds,
+  Markdown inline links/images, full/collapsed/shortcut reference-style image
+  definitions, and HTML `<img src>` references. The scanner recognizes backtick
+  and tilde fenced code with variable-length closing fences plus exact-length
+  inline code spans. Protected code forms are evidence but are never rewritten
+  or copied; unclosed backtick runs are literal text and cannot suppress later
+  active references. This is deliberate importer lexing, not a claim of full
+  CommonMark coverage.
+- Interpret the user-supplied reference once at the shared boundary before any
+  page-relative join or inventory lookup. Percent decoding is path decoding:
+  valid `%XX` triplets decode, malformed/truncated percent sequences remain
+  literal, and `+` remains plus rather than becoming a space. URI schemes are
+  classified generically and case-insensitively by syntax rather than an
+  allowlist; protocol-relative URIs and fragments are non-local. One-letter
+  schemes are conservatively treated as Windows drive forms because spellings
+  such as `C:/…` and `C:…` are drive paths in migration input. Absolute paths,
+  drive-prefixed paths, Windows separators, and references that escape the
+  source root are refused before resolution and never use basename fallback.
+- Normalize accepted local reference paths lexically before lookup. Valid
+  internal `.`/`..` segments may normalize to an in-root exact path, and exact
+  normalized in-root matches win before any documented basename fallback. Raw
+  query or fragment delimiters on local references are unsupported and remain
+  raw with explicit evidence; percent-encoded `%3F`/`%23` are filename data,
+  not delimiters.
 - Shape within-tree names with the shared Boris-safe asset filename sanitizer.
   Resolve case-insensitive name collisions and file/directory prefix collisions
   deterministically within each page; collisions are review evidence.
@@ -55,3 +70,5 @@ media item reports its owner-page copy in `content_asset`/`reference` and, when
 the generated archive trunk also uses it as a feed cover, the second copy in
 `trunk_asset`/`trunk_reference`. Missing, unsafe, symlinked, or otherwise
 rejected or copy-failed media keeps null destination/reference fields and review evidence. Instagram destination fields are populated only after the corresponding bytes are actually emitted.
+
+Copy evidence is source-keyed: repeated A/B/A references to two sources report each reference against the copy for its own resolved source, never against the planner's most recent copy.

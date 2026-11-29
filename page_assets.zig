@@ -146,6 +146,16 @@ pub const Planner = struct {
         copy.status = "copied";
         return reference;
     }
+
+    /// Return the copy record for one exact source path. Evidence must use
+    /// this source-keyed lookup rather than the planner's most recent copy;
+    /// A/B/A reference sequences are common in migrated pages.
+    pub fn copyForSource(self: *const Planner, source_path: []const u8) ?AssetCopy {
+        for (self.copies.items) |copy| {
+            if (std.mem.eql(u8, copy.source_path, source_path)) return copy;
+        }
+        return null;
+    }
 };
 
 pub fn isUnsafeRelativePath(path: []const u8) bool {
@@ -282,26 +292,33 @@ pub fn normalizeInRoot(allocator: std.mem.Allocator, base_dir: []const u8, targe
     return out;
 }
 
+fn isHexChar(c: u8) bool {
+    return (c >= '0' and c <= '9') or
+        (c >= 'a' and c <= 'f') or
+        (c >= 'A' and c <= 'F');
+}
+
 fn hexVal(c: u8) u8 {
     if (c >= '0' and c <= '9') return c - '0';
     if (c >= 'a' and c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
-    return 0;
+    return c - 'A' + 10;
 }
 
+/// Decode a URL path segment as a path, not as HTML form data. Valid `%XX`
+/// hex triplets decode; malformed or truncated percent sequences remain
+/// literal. In particular `+` is a literal plus in a path and must not become
+/// a space. A decoded NUL is preserved here so path validation can reject it
+/// explicitly at the resolution boundary.
 pub fn percentDecodeAlloc(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     var i: usize = 0;
     while (i < s.len) {
-        if (s[i] == '%' and i + 2 < s.len) {
+        if (s[i] == '%' and i + 2 < s.len and isHexChar(s[i + 1]) and isHexChar(s[i + 2])) {
             const hi = hexVal(s[i + 1]);
             const lo = hexVal(s[i + 2]);
             try out.append(allocator, (hi << 4) | lo);
             i += 3;
-        } else if (s[i] == '+') {
-            try out.append(allocator, ' ');
-            i += 1;
         } else {
             try out.append(allocator, s[i]);
             i += 1;
@@ -310,41 +327,300 @@ pub fn percentDecodeAlloc(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
     return try out.toOwnedSlice(allocator);
 }
 
-pub const LocalMediaHitKind = enum {
+pub const ReferenceClass = enum {
+    empty,
+    external_uri,
+    protocol_relative_uri,
+    fragment,
+    unsafe_absolute,
+    unsafe_drive,
+    unsafe_windows_separator,
+    local_path,
+};
+
+fn isAsciiAlpha(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z');
+}
+
+fn isSchemeChar(c: u8) bool {
+    return isAsciiAlpha(c) or (c >= '0' and c <= '9') or c == '+' or c == '-' or c == '.';
+}
+
+fn schemeLen(target: []const u8) ?usize {
+    if (target.len < 2 or !isAsciiAlpha(target[0])) return null;
+    var i: usize = 1;
+    while (i < target.len and isSchemeChar(target[i])) i += 1;
+    if (i < target.len and target[i] == ':') return i;
+    return null;
+}
+
+/// Classify the decoded user reference before any path joining or inventory
+/// lookup. URI schemes are recognized generically and case-insensitively by
+/// syntax rather than by an allowlist. A one-letter scheme is treated as a
+/// Windows drive form: that is deliberately conservative because `x:foo` is a
+/// drive-relative Windows path as well as a technically valid URI scheme, and
+/// migration input must never resolve it as either a local file or fetchable
+/// external URL.
+pub fn classifyReferenceTarget(target: []const u8) ReferenceClass {
+    const t = std.mem.trim(u8, target, " \t\r\n");
+    if (t.len == 0) return .empty;
+    if (t[0] == '#') return .fragment;
+    if (std.mem.startsWith(u8, t, "//")) return .protocol_relative_uri;
+    if (schemeLen(t)) |len| {
+        if (len == 1) return .unsafe_drive;
+        return .external_uri;
+    }
+    if (t[0] == '/') return .unsafe_absolute;
+    if (std.mem.indexOfScalar(u8, t, '\\') != null) return .unsafe_windows_separator;
+    return .local_path;
+}
+
+pub const InterpretedReference = struct {
+    raw: []const u8,
+    decoded: []const u8,
+    class: ReferenceClass,
+    /// Raw `?`/`#` delimiters are URI syntax. Percent-encoded `%3F`/`%23`
+    /// are data instead and do not set these bits after decoding.
+    has_raw_query: bool,
+    has_raw_fragment: bool,
+    traversal_shaped: bool,
+};
+
+/// Decode and classify a user-supplied reference once at the interpretation
+/// boundary. Callers must make the safety decision before joining the target
+/// to a page directory. This type deliberately keeps raw delimiter metadata
+/// that percent-decoding alone would erase.
+pub fn interpretReference(allocator: std.mem.Allocator, raw: []const u8) !InterpretedReference {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    const decoded = try percentDecodeAlloc(allocator, trimmed);
+    return .{
+        .raw = trimmed,
+        .decoded = decoded,
+        .class = classifyReferenceTarget(decoded),
+        .has_raw_query = std.mem.indexOfScalar(u8, trimmed, '?') != null,
+        .has_raw_fragment = std.mem.indexOfScalar(u8, trimmed, '#') != null,
+        .traversal_shaped = isTraversalShapedTarget(decoded),
+    };
+}
+
+pub const ReferenceInterpretation = union(enum) {
+    /// External URIs, protocol-relative URIs, empty references, and fragments
+    /// are deliberately outside the local-media inventory.
+    external_or_special: InterpretedReference,
+    /// Absolute, drive-prefixed, Windows-separator, or otherwise unsafe local
+    /// forms. These must be refused before any page-relative join.
+    unsafe_reference: InterpretedReference,
+    /// Raw URI query/fragment delimiters on an otherwise local reference. The
+    /// lab does not strip or invent semantics for these suffixes.
+    unsupported_query_fragment: InterpretedReference,
+    /// A decoded local path candidate safe to normalize against a page/source
+    /// directory. Exact inventory resolution and basename policy remain
+    /// emitter-specific because their source layouts differ.
+    local: InterpretedReference,
+};
+
+/// Interpret a user reference into the shared boundary decision used by the
+/// emitters. This is the single place where decoding, URI classification, raw
+/// delimiter handling, and local/unsafe separation are combined.
+pub fn interpretLocalReference(allocator: std.mem.Allocator, raw: []const u8) !ReferenceInterpretation {
+    const ref = try interpretReference(allocator, raw);
+    return switch (ref.class) {
+        .empty, .fragment, .external_uri, .protocol_relative_uri => .{ .external_or_special = ref },
+        .unsafe_absolute, .unsafe_drive, .unsafe_windows_separator => .{ .unsafe_reference = ref },
+        .local_path => if (ref.has_raw_query or ref.has_raw_fragment)
+            .{ .unsupported_query_fragment = ref }
+        else
+            .{ .local = ref },
+    };
+}
+
+/// Normalize an already-decoded local reference after validating that it is
+/// actually local. This helper is the only supported path from user reference
+/// text to lexical inventory paths; non-local, drive-prefixed, absolute, and
+/// Windows-separator forms fail before they can be joined to `base_dir`.
+pub fn validateLocalReferenceTarget(decoded_target: []const u8) !void {
+    switch (classifyReferenceTarget(decoded_target)) {
+        .local_path => {},
+        .empty => return error.EmptyPath,
+        else => return error.UnsafePath,
+    }
+    if (std.mem.indexOfScalar(u8, decoded_target, 0) != null) return error.UnsafePath;
+}
+
+pub fn normalizeReferenceInRoot(allocator: std.mem.Allocator, base_dir: []const u8, decoded_target: []const u8) ![]u8 {
+    // Validate before normalizeInRoot conceptually joins base_dir and target:
+    // drive prefixes, absolute paths, and Windows separators are properties of
+    // the user reference and must never become inert-looking path segments.
+    try validateLocalReferenceTarget(decoded_target);
+    return try normalizeInRoot(allocator, base_dir, decoded_target);
+}
+
+pub const MarkdownProtection = enum {
+    active,
+    fenced_code,
+    inline_code,
+};
+
+pub const MarkdownReferenceKind = enum {
+    wiki_link,
+    wiki_embed,
+    markdown_inline_link,
     markdown_inline_image,
     markdown_reference_definition,
     html_img,
 };
 
-pub const LocalMediaHit = struct {
-    kind: LocalMediaHitKind,
-    /// Full construct used as report evidence.
+/// One scanner hit. `target_start`/`target_end` delimit only the destination
+/// bytes for Markdown/HTML media forms, so callers can rewrite the destination
+/// without inventing a new serialization of the surrounding construct. Wiki
+/// hits are rewritten as whole constructs; for them the span still identifies
+/// the trimmed wiki target inside the outer brackets.
+pub const MarkdownReferenceHit = struct {
+    kind: MarkdownReferenceKind,
     start: usize,
     end: usize,
-    /// Exact byte span containing only the local target. Rewriting replaces
-    /// this span and preserves the surrounding Markdown/HTML form.
     target_start: usize,
     target_end: usize,
     target: []const u8,
-    in_fence: bool,
+    protection: MarkdownProtection,
+
+    // Markdown inline link/image text.
+    text: []const u8 = "",
+
+    // Wiki-link parsed fields.
+    raw_inner: []const u8 = "",
+    alias: ?[]const u8 = null,
+    fragment: ?[]const u8 = null,
+    has_heading_or_block: bool = false,
+    has_size_param: bool = false,
 };
 
-fn scanFenceMap(body: []const u8, allocator: std.mem.Allocator) ![]bool {
-    const map = try allocator.alloc(bool, body.len);
-    @memset(map, false);
-    var i: usize = 0;
-    var in_fence = false;
+pub const MarkdownScanOptions = struct {
+    include_wiki: bool = false,
+    include_markdown_inline_links: bool = false,
+    include_markdown_inline_images: bool = true,
+    include_reference_definitions: bool = true,
+    include_html_img: bool = true,
+};
+
+const FenceOpen = struct {
+    char: u8,
+    len: usize,
+};
+
+fn trimMarkdownSpace(s: []const u8) []const u8 {
+    return std.mem.trim(u8, s, " \t\r\n");
+}
+
+fn fenceIndent(line: []const u8) ?usize {
+    var pos: usize = 0;
+    while (pos < line.len and line[pos] == ' ') pos += 1;
+    if (pos > 3) return null;
+    return pos;
+}
+
+fn parseFenceOpening(line: []const u8) ?FenceOpen {
+    const start = fenceIndent(line) orelse return null;
+    if (start >= line.len) return null;
+    const c = line[start];
+    if (c != '`' and c != '~') return null;
+    var end = start;
+    while (end < line.len and line[end] == c) end += 1;
+    const len = end - start;
+    if (len < 3) return null;
+    const info = line[end..];
+    // CommonMark excludes backticks in a backtick-fence info string. Tilde
+    // fences have no equivalent restriction.
+    if (c == '`' and std.mem.indexOfScalar(u8, info, '`') != null) return null;
+    return .{ .char = c, .len = len };
+}
+
+fn isFenceClosing(line: []const u8, open: FenceOpen) bool {
+    const start = fenceIndent(line) orelse return false;
+    if (start >= line.len or line[start] != open.char) return false;
+    var end = start;
+    while (end < line.len and line[end] == open.char) end += 1;
+    if (end - start < open.len) return false;
+    return trimMarkdownSpace(line[end..]).len == 0;
+}
+
+fn markProtection(map: []MarkdownProtection, start: usize, end: usize, protection: MarkdownProtection) void {
+    for (map[start..end]) |*cell| cell.* = protection;
+}
+
+fn backtickRunLen(body: []const u8, pos: usize) usize {
+    var end = pos;
+    while (end < body.len and body[end] == '`') end += 1;
+    return end - pos;
+}
+
+fn findExactBacktickRun(body: []const u8, start: usize, wanted: usize, map: []const MarkdownProtection) ?usize {
+    var i = start;
     while (i < body.len) {
-        if (i + 2 < body.len and body[i] == '`' and body[i + 1] == '`' and body[i + 2] == '`') {
-            in_fence = !in_fence;
-            map[i] = in_fence;
-            map[i + 1] = in_fence;
-            map[i + 2] = in_fence;
-            i += 3;
+        if (map[i] == .fenced_code) return null;
+        if (body[i] != '`') {
+            i += 1;
             continue;
         }
-        map[i] = in_fence;
-        i += 1;
+        const len = backtickRunLen(body, i);
+        if (len == wanted) return i;
+        i += len;
+    }
+    return null;
+}
+
+/// Build a byte-granular protection map for the Markdown forms this importer
+/// supports. Fenced code is line-oriented and handles backtick/tilde fences
+/// with variable-length closing fences. Inline code spans use exact-length
+/// backtick delimiters outside fenced blocks. Unclosed backtick runs remain
+/// ordinary text, so an inline triple-backtick sequence cannot false-skip
+/// later active references.
+fn scanMarkdownProtectionMap(allocator: std.mem.Allocator, body: []const u8) ![]MarkdownProtection {
+    const map = try allocator.alloc(MarkdownProtection, body.len);
+    for (map) |*cell| cell.* = .active;
+
+    var open_fence: ?FenceOpen = null;
+    var line_start: usize = 0;
+    while (line_start < body.len) {
+        var line_end = line_start;
+        while (line_end < body.len and body[line_end] != '\n') line_end += 1;
+        const raw_end = if (line_end < body.len) line_end + 1 else line_end;
+        const line = body[line_start..line_end];
+
+        if (open_fence) |open| {
+            markProtection(map, line_start, raw_end, .fenced_code);
+            if (isFenceClosing(line, open)) open_fence = null;
+        } else if (parseFenceOpening(line)) |open| {
+            markProtection(map, line_start, raw_end, .fenced_code);
+            open_fence = open;
+        }
+        line_start = raw_end;
+    }
+
+    var i: usize = 0;
+    while (i < body.len) {
+        if (map[i] != .active) {
+            i += 1;
+            continue;
+        }
+        // Backslash-escaped backticks are literal text and cannot open a code
+        // span. Once a span is open its bytes are already marked inactive;
+        // backslashes inside the span correctly have no escaping power there.
+        if (body[i] == '\\') {
+            i += @min(@as(usize, 2), body.len - i);
+            continue;
+        }
+        if (body[i] != '`') {
+            i += 1;
+            continue;
+        }
+        const len = backtickRunLen(body, i);
+        if (findExactBacktickRun(body, i + len, len, map)) |close| {
+            markProtection(map, i, close + len, .inline_code);
+            i = close + len;
+        } else {
+            i += len;
+        }
     }
     return map;
 }
@@ -365,254 +641,496 @@ fn normalizeReferenceLabel(allocator: std.mem.Allocator, label: []const u8) ![]u
     return try out.toOwnedSlice(allocator);
 }
 
-fn scanMarkdownInlineImages(allocator: std.mem.Allocator, body: []const u8, fence: []const bool, hits: *std.ArrayList(LocalMediaHit)) !void {
-    var i: usize = 0;
-    while (i + 1 < body.len) {
-        if (body[i] != '!' or body[i + 1] != '[') {
-            i += 1;
-            continue;
-        }
-        const start = i;
-        var j = i + 2;
-        var depth: usize = 1;
-        while (j < body.len) : (j += 1) {
-            if (body[j] == '\n') break;
-            if (body[j] == '[') depth += 1;
-            if (body[j] == ']') {
-                depth -= 1;
-                if (depth == 0) break;
-            }
-        }
-        if (j >= body.len or body[j] != ']' or j + 1 >= body.len or body[j + 1] != '(') {
-            i = start + 2;
-            continue;
-        }
-        const url_open = j + 2;
-        var k = url_open;
-        while (k < body.len and body[k] != ')' and body[k] != '\n') : (k += 1) {}
-        if (k >= body.len or body[k] != ')') {
-            i = url_open;
-            continue;
-        }
-        var ts = url_open;
-        var te = k;
-        while (ts < te and (body[ts] == ' ' or body[ts] == '\t')) ts += 1;
-        while (te > ts and (body[te - 1] == ' ' or body[te - 1] == '\t')) te -= 1;
-        if (ts < te and body[ts] == '<') {
-            const close = std.mem.indexOfScalarPos(u8, body, ts + 1, '>') orelse {
-                i = k + 1;
-                continue;
-            };
-            if (close > te) {
-                i = k + 1;
-                continue;
-            }
-            ts += 1;
-            te = close;
-        } else {
-            var end = ts;
-            while (end < te and body[end] != ' ' and body[end] != '\t') end += 1;
-            te = end;
-        }
-        if (te > ts) {
-            try hits.append(allocator, .{
-                .kind = .markdown_inline_image,
-                .start = start,
-                .end = k + 1,
-                .target_start = ts,
-                .target_end = te,
-                .target = body[ts..te],
-                .in_fence = fence[start],
-            });
-        }
-        i = k + 1;
+fn labelListContains(labels: []const []const u8, wanted: []const u8) bool {
+    for (labels) |label| {
+        if (std.mem.eql(u8, label, wanted)) return true;
     }
+    return false;
 }
 
-fn scanMarkdownReferenceDefinitions(allocator: std.mem.Allocator, body: []const u8, fence: []const bool, hits: *std.ArrayList(LocalMediaHit)) !void {
-    var used_labels = std.StringHashMapUnmanaged(void){};
-    defer used_labels.deinit(allocator);
-
-    // Collect labels actually used by reference-style images. Definitions for
-    // ordinary reference links are not media references and must not create
-    // misleading media evidence.
-    var i: usize = 0;
-    while (i + 1 < body.len) {
-        if (body[i] != '!' or body[i + 1] != '[') {
-            i += 1;
-            continue;
+fn findClosingBracket(body: []const u8, open: usize, protection: ?[]const MarkdownProtection) ?usize {
+    var depth: usize = 1;
+    var i = open + 1;
+    while (i < body.len) {
+        // Brackets inside an inline code span are literal text, not link
+        // structure. This matters for alt text such as ![`]`].
+        if (protection == null or protection.?[i] == .active) {
+            if (body[i] == '\\') {
+                i += 2;
+                continue;
+            }
+            if (body[i] == '\n') return null;
+            if (body[i] == '[') depth += 1;
+            if (body[i] == ']') {
+                depth -= 1;
+                if (depth == 0) return i;
+            }
         }
-        var alt_end = i + 2;
-        while (alt_end < body.len and body[alt_end] != ']' and body[alt_end] != '\n') alt_end += 1;
-        if (alt_end >= body.len or body[alt_end] != ']') {
+        i += 1;
+    }
+    return null;
+}
+
+fn skipSpacesNoNewline(body: []const u8, start: usize) usize {
+    var pos = start;
+    while (pos < body.len and (body[pos] == ' ' or body[pos] == '\t')) pos += 1;
+    return pos;
+}
+
+fn scanQuoted(body: []const u8, start: usize, quote: u8) ?usize {
+    var i = start;
+    while (i < body.len) {
+        if (body[i] == '\\') {
             i += 2;
             continue;
         }
-        var label: []const u8 = "";
-        var consumed_end = alt_end + 1;
-        if (consumed_end < body.len and body[consumed_end] == '[') {
-            const label_open = consumed_end + 1;
-            var label_end = label_open;
-            while (label_end < body.len and body[label_end] != ']' and body[label_end] != '\n') label_end += 1;
-            if (label_end < body.len and body[label_end] == ']') {
-                label = body[label_open..label_end];
-                consumed_end = label_end + 1;
+        if (body[i] == '\n') return null;
+        if (body[i] == quote) return i;
+        i += 1;
+    }
+    return null;
+}
+
+/// Return the closing parenthesis after an optional Markdown title. Supported
+/// titles are double-quoted, single-quoted, or parenthesized on the same line.
+fn inlineConstructEnd(body: []const u8, after_target: usize) ?usize {
+    var pos = skipSpacesNoNewline(body, after_target);
+    if (pos >= body.len or body[pos] == '\n') return null;
+    if (body[pos] == ')') return pos + 1;
+
+    var title_end: usize = undefined;
+    if (body[pos] == '"' or body[pos] == '\'') {
+        const close = scanQuoted(body, pos + 1, body[pos]) orelse return null;
+        title_end = close + 1;
+    } else if (body[pos] == '(') {
+        const close = scanQuoted(body, pos + 1, ')') orelse return null;
+        title_end = close + 1;
+    } else {
+        return null;
+    }
+    pos = skipSpacesNoNewline(body, title_end);
+    if (pos < body.len and body[pos] == ')') return pos + 1;
+    return null;
+}
+
+const InlineTargetParse = struct {
+    target_start: usize,
+    target_end: usize,
+    end: usize,
+};
+
+/// Parse the destination part of an inline Markdown link/image. Angle-bracket
+/// destinations, balanced parentheses in bare destinations, escaped bytes, and
+/// simple same-line optional titles are supported. This is deliberately not a
+/// full CommonMark parser; unsupported shapes simply produce no hit and remain
+/// raw instead of being rewritten unsafely.
+fn parseInlineTarget(body: []const u8, open_paren: usize) ?InlineTargetParse {
+    const pos = skipSpacesNoNewline(body, open_paren + 1);
+    if (pos >= body.len or body[pos] == '\n') return null;
+
+    var ts = pos;
+    var te = pos;
+    var after_target = pos;
+    if (body[pos] == '<') {
+        ts = pos + 1;
+        var close = ts;
+        while (close < body.len) {
+            if (body[close] == '\\') {
+                close += 2;
+                continue;
             }
+            if (body[close] == '\n') return null;
+            if (body[close] == '>') break;
+            close += 1;
         }
-        var is_reference_usage = consumed_end > alt_end + 1;
-        if (!is_reference_usage and (consumed_end >= body.len or body[consumed_end] != '(')) {
-            // Shortcut reference image: ![hero]. Inline images are excluded by
-            // the immediately following target parenthesis.
-            label = body[i + 2 .. alt_end];
-            is_reference_usage = label.len > 0;
-        }
-        if (is_reference_usage) {
-            if (label.len == 0) label = body[i + 2 .. alt_end];
-            const normalized = try normalizeReferenceLabel(allocator, label);
-            if (normalized.len > 0) try used_labels.put(allocator, normalized, {});
-        }
-        i = consumed_end;
-    }
-    if (used_labels.count() == 0) return;
-
-    var line_start: usize = 0;
-    while (line_start < body.len) {
-        var line_end = line_start;
-        while (line_end < body.len and body[line_end] != '\n') line_end += 1;
-        const raw_end = if (line_end < body.len) line_end + 1 else line_end;
-        defer line_start = raw_end;
-        if (fence[line_start]) continue;
-
-        var pos = line_start;
-        var indent: usize = 0;
-        while (pos < line_end and body[pos] == ' ' and indent < 4) {
-            pos += 1;
-            indent += 1;
-        }
-        if (indent > 3 or pos >= line_end or body[pos] != '[') continue;
-        const label_close = std.mem.indexOfScalarPos(u8, body, pos + 1, ']') orelse continue;
-        if (label_close >= line_end or label_close + 1 >= line_end or body[label_close + 1] != ':') continue;
-        const normalized = try normalizeReferenceLabel(allocator, body[pos + 1 .. label_close]);
-        if (!used_labels.contains(normalized)) continue;
-
-        var ts = label_close + 2;
-        while (ts < line_end and (body[ts] == ' ' or body[ts] == '\t')) ts += 1;
-        var te = line_end;
-        while (te > ts and (body[te - 1] == ' ' or body[te - 1] == '\t' or body[te - 1] == '\r')) te -= 1;
-        if (ts >= te) continue;
-        if (body[ts] == '<') {
-            const close = std.mem.indexOfScalarPos(u8, body, ts + 1, '>') orelse continue;
-            if (close > te) continue;
-            ts += 1;
-            te = close;
-        } else {
-            var end = ts;
-            while (end < te and body[end] != ' ' and body[end] != '\t') end += 1;
-            te = end;
-        }
-        if (te <= ts) continue;
-        try hits.append(allocator, .{
-            .kind = .markdown_reference_definition,
-            .start = line_start,
-            .end = raw_end,
-            .target_start = ts,
-            .target_end = te,
-            .target = body[ts..te],
-            .in_fence = false,
-        });
-    }
-}
-
-fn asciiEqIgnoreCase(a: []const u8, b: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(a, b);
-}
-
-fn scanHtmlImages(allocator: std.mem.Allocator, body: []const u8, fence: []const bool, hits: *std.ArrayList(LocalMediaHit)) !void {
-    var i: usize = 0;
-    while (i + 4 < body.len) {
-        if (body[i] != '<' or !std.ascii.eqlIgnoreCase(body[i + 1 .. i + 4], "img")) {
+        if (close >= body.len or body[close] != '>') return null;
+        te = close;
+        after_target = close + 1;
+    } else {
+        var depth: usize = 0;
+        var i = pos;
+        var direct_close = false;
+        while (i < body.len) {
+            const c = body[i];
+            if (c == '\\') {
+                i += 2;
+                continue;
+            }
+            if (c == '\n') return null;
+            if (c == '(') {
+                depth += 1;
+            } else if (c == ')') {
+                if (depth == 0) {
+                    te = i;
+                    after_target = i;
+                    direct_close = true;
+                    break;
+                }
+                depth -= 1;
+            } else if (c == ' ' or c == '\t') {
+                te = i;
+                after_target = i;
+                break;
+            }
             i += 1;
-            continue;
         }
-        const start = i;
-        var tag_end = i + 4;
-        var quote: u8 = 0;
-        while (tag_end < body.len) : (tag_end += 1) {
-            const c = body[tag_end];
-            if (quote != 0) {
-                if (c == quote) quote = 0;
-            } else if (c == '"' or c == '\'') {
-                quote = c;
-            } else if (c == '>') {
-                break;
-            }
-        }
-        if (tag_end >= body.len) break;
-        const end = tag_end + 1;
+        if (!direct_close and te == pos and after_target == pos) return null;
+    }
 
-        var pos = i + 4;
-        var found = false;
-        var ts: usize = 0;
-        var te: usize = 0;
-        while (pos < tag_end) {
-            while (pos < tag_end and (body[pos] == ' ' or body[pos] == '\t' or body[pos] == '\r' or body[pos] == '\n' or body[pos] == '/')) pos += 1;
-            const name_start = pos;
-            while (pos < tag_end and body[pos] != ' ' and body[pos] != '\t' and body[pos] != '\r' and body[pos] != '\n' and body[pos] != '=' and body[pos] != '/') pos += 1;
-            const name = body[name_start..pos];
-            while (pos < tag_end and (body[pos] == ' ' or body[pos] == '\t' or body[pos] == '\r' or body[pos] == '\n')) pos += 1;
-            if (pos >= tag_end or body[pos] != '=') continue;
-            pos += 1;
-            while (pos < tag_end and (body[pos] == ' ' or body[pos] == '\t' or body[pos] == '\r' or body[pos] == '\n')) pos += 1;
-            if (pos >= tag_end) break;
-            if (body[pos] == '"' or body[pos] == '\'') {
-                const q = body[pos];
-                pos += 1;
-                ts = pos;
-                while (pos < tag_end and body[pos] != q) pos += 1;
-                te = pos;
-                if (pos < tag_end) pos += 1;
-            } else {
-                ts = pos;
-                while (pos < tag_end and body[pos] != ' ' and body[pos] != '\t' and body[pos] != '\r' and body[pos] != '\n') pos += 1;
-                te = pos;
-            }
-            if (asciiEqIgnoreCase(name, "src") and te > ts) {
-                found = true;
+    const end = inlineConstructEnd(body, after_target) orelse return null;
+    while (te > ts and (body[te - 1] == ' ' or body[te - 1] == '\t')) te -= 1;
+    if (te <= ts) return null;
+    return .{ .target_start = ts, .target_end = te, .end = end };
+}
+
+fn parseWikiReference(body: []const u8, start: usize, is_embed: bool, protection: MarkdownProtection) ?MarkdownReferenceHit {
+    const open_end = if (is_embed) start + 3 else start + 2;
+    var close = open_end;
+    while (close + 1 < body.len and !(body[close] == ']' and body[close + 1] == ']')) : (close += 1) {
+        if (body[close] == '\n') return null;
+    }
+    if (close + 1 >= body.len or body[close] != ']' or body[close + 1] != ']') return null;
+
+    const inner = body[open_end..close];
+    var target_begin: usize = 0;
+    var target_end: usize = inner.len;
+    var alias: ?[]const u8 = null;
+    var fragment: ?[]const u8 = null;
+    var has_hb = false;
+    var has_size = false;
+
+    if (std.mem.indexOfScalar(u8, inner, '|')) |pipe| {
+        target_end = pipe;
+        const after = inner[pipe + 1 ..];
+        var all_digit = after.len > 0;
+        for (after) |c| {
+            if (c < '0' or c > '9') {
+                all_digit = false;
                 break;
             }
         }
-        if (found) {
-            try hits.append(allocator, .{
+        if (is_embed and all_digit) {
+            has_size = true;
+        } else {
+            alias = trimMarkdownSpace(after);
+        }
+    }
+    if (std.mem.indexOfScalar(u8, inner[target_begin..target_end], '#')) |hash_rel| {
+        const hash = target_begin + hash_rel;
+        fragment = inner[hash + 1 .. target_end];
+        target_end = hash;
+        has_hb = fragment.?.len > 0;
+    }
+    while (target_begin < target_end and (inner[target_begin] == ' ' or inner[target_begin] == '\t')) target_begin += 1;
+    while (target_end > target_begin and (inner[target_end - 1] == ' ' or inner[target_end - 1] == '\t')) target_end -= 1;
+
+    return .{
+        .kind = if (is_embed) .wiki_embed else .wiki_link,
+        .start = start,
+        .end = close + 2,
+        .target_start = open_end + target_begin,
+        .target_end = open_end + target_end,
+        .target = inner[target_begin..target_end],
+        .protection = protection,
+        .raw_inner = inner,
+        .alias = alias,
+        .fragment = fragment,
+        .has_heading_or_block = has_hb,
+        .has_size_param = has_size,
+    };
+}
+
+const MarkdownInlineParse = struct {
+    hit: ?MarkdownReferenceHit,
+    reference_label: ?[]const u8,
+    consumed_end: usize,
+};
+
+fn parseMarkdownInlineOrReferenceUsage(body: []const u8, start: usize, is_image: bool, protection_map: []const MarkdownProtection) ?MarkdownInlineParse {
+    const protection = protection_map[start];
+    const text_open = if (is_image) start + 2 else start + 1;
+    const structural_protection: ?[]const MarkdownProtection = if (protection == .active) protection_map else null;
+    const close = findClosingBracket(body, text_open - 1, structural_protection) orelse return null;
+    const text = body[text_open..close];
+    const after = close + 1;
+
+    if (after < body.len and body[after] == '(') {
+        if (parseInlineTarget(body, after)) |parsed| {
+            return .{
+                .hit = .{
+                    .kind = if (is_image) .markdown_inline_image else .markdown_inline_link,
+                    .start = start,
+                    .end = parsed.end,
+                    .target_start = parsed.target_start,
+                    .target_end = parsed.target_end,
+                    .target = body[parsed.target_start..parsed.target_end],
+                    .protection = protection,
+                    .text = text,
+                },
+                .reference_label = null,
+                .consumed_end = parsed.end,
+            };
+        }
+        return null;
+    }
+
+    if (!is_image) return null;
+    var label: []const u8 = text;
+    var consumed_end = after;
+    if (after < body.len and body[after] == '[') {
+        if (findClosingBracket(body, after, structural_protection)) |label_close| {
+            label = body[after + 1 .. label_close];
+            if (label.len == 0) label = text;
+            consumed_end = label_close + 1;
+        }
+    }
+    if (label.len == 0) return null;
+    return .{
+        .hit = null,
+        .reference_label = label,
+        .consumed_end = consumed_end,
+    };
+}
+
+fn parseHtmlImg(body: []const u8, start: usize, protection: MarkdownProtection) ?MarkdownReferenceHit {
+    if (start + 4 >= body.len or !std.ascii.eqlIgnoreCase(body[start + 1 .. start + 4], "img")) return null;
+    if (start + 4 < body.len) {
+        const boundary = body[start + 4];
+        if (!(boundary == ' ' or boundary == '\t' or boundary == '\r' or boundary == '\n' or boundary == '/' or boundary == '>')) return null;
+    }
+    var tag_end = start + 4;
+    var quote: u8 = 0;
+    while (tag_end < body.len) : (tag_end += 1) {
+        const c = body[tag_end];
+        if (quote != 0) {
+            if (c == quote) quote = 0;
+        } else if (c == '"' or c == '\'') {
+            quote = c;
+        } else if (c == '>') {
+            break;
+        }
+    }
+    if (tag_end >= body.len) return null;
+
+    var pos = start + 4;
+    while (pos < tag_end) {
+        while (pos < tag_end and (body[pos] == ' ' or body[pos] == '\t' or body[pos] == '\r' or body[pos] == '\n' or body[pos] == '/')) pos += 1;
+        const name_start = pos;
+        while (pos < tag_end and body[pos] != ' ' and body[pos] != '\t' and body[pos] != '\r' and body[pos] != '\n' and body[pos] != '=' and body[pos] != '/') pos += 1;
+        const name = body[name_start..pos];
+        while (pos < tag_end and (body[pos] == ' ' or body[pos] == '\t' or body[pos] == '\r' or body[pos] == '\n')) pos += 1;
+        if (pos >= tag_end or body[pos] != '=') continue;
+        pos += 1;
+        while (pos < tag_end and (body[pos] == ' ' or body[pos] == '\t' or body[pos] == '\r' or body[pos] == '\n')) pos += 1;
+        if (pos >= tag_end) break;
+
+        var ts = pos;
+        var te = pos;
+        if (body[pos] == '"' or body[pos] == '\'') {
+            const q = body[pos];
+            pos += 1;
+            ts = pos;
+            while (pos < tag_end and body[pos] != q) pos += 1;
+            te = pos;
+            if (pos < tag_end) pos += 1;
+        } else {
+            ts = pos;
+            while (pos < tag_end and body[pos] != ' ' and body[pos] != '\t' and body[pos] != '\r' and body[pos] != '\n') pos += 1;
+            te = pos;
+        }
+        if (std.ascii.eqlIgnoreCase(name, "src") and te > ts) {
+            return .{
                 .kind = .html_img,
                 .start = start,
-                .end = end,
+                .end = tag_end + 1,
                 .target_start = ts,
                 .target_end = te,
                 .target = body[ts..te],
-                .in_fence = fence[start],
-            });
+                .protection = protection,
+            };
         }
-        i = end;
     }
+    return null;
 }
 
-/// Scan common local-media reference forms. Inline Markdown images are
-/// optional because Notion already has a legacy inline scanner; reference
-/// definitions are emitted only when a reference-style image uses their label.
-pub fn scanLocalMediaReferences(allocator: std.mem.Allocator, body: []const u8, include_inline_images: bool) ![]LocalMediaHit {
-    const fence = try scanFenceMap(body, allocator);
-    defer allocator.free(fence);
-    var hits: std.ArrayList(LocalMediaHit) = .empty;
+const ReferenceDefinitionParse = struct {
+    label: []const u8,
+    target_start: usize,
+    target_end: usize,
+};
+
+fn parseReferenceDefinitionLine(body: []const u8, line_start: usize, line_end: usize) ?ReferenceDefinitionParse {
+    var pos = line_start;
+    var indent: usize = 0;
+    while (pos < line_end and body[pos] == ' ' and indent < 4) {
+        pos += 1;
+        indent += 1;
+    }
+    if (indent > 3 or pos >= line_end or body[pos] != '[') return null;
+    var label_close = pos + 1;
+    while (label_close < line_end and body[label_close] != ']') : (label_close += 1) {}
+    if (label_close >= line_end or label_close + 1 >= line_end or body[label_close + 1] != ':') return null;
+
+    var ts = label_close + 2;
+    while (ts < line_end and (body[ts] == ' ' or body[ts] == '\t')) ts += 1;
+    var te = line_end;
+    while (te > ts and (body[te - 1] == ' ' or body[te - 1] == '\t' or body[te - 1] == '\r')) te -= 1;
+    if (ts >= te) return null;
+    if (body[ts] == '<') {
+        var close = ts + 1;
+        while (close < te and body[close] != '>') close += 1;
+        if (close >= te) return null;
+        ts += 1;
+        te = close;
+    } else {
+        var end = ts;
+        while (end < te and body[end] != ' ' and body[end] != '\t') end += 1;
+        te = end;
+    }
+    if (te <= ts) return null;
+    return .{ .label = body[pos + 1 .. label_close], .target_start = ts, .target_end = te };
+}
+
+/// Scan the supported Markdown/HTML reference forms with one explicit lexer.
+/// Inactive hits inside fenced or inline code are retained with a protection
+/// tag so callers can preserve the existing audit evidence, but callers must
+/// never rewrite or copy for a non-active hit.
+pub fn scanMarkdownReferences(allocator: std.mem.Allocator, body: []const u8, options: MarkdownScanOptions) ![]MarkdownReferenceHit {
+    const protection = try scanMarkdownProtectionMap(allocator, body);
+    defer allocator.free(protection);
+
+    var label_arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer label_arena_state.deinit();
+    const label_allocator = label_arena_state.allocator();
+    var used_reference_labels: std.ArrayList([]const u8) = .empty;
+
+    var hits: std.ArrayList(MarkdownReferenceHit) = .empty;
     errdefer hits.deinit(allocator);
-    if (include_inline_images) try scanMarkdownInlineImages(allocator, body, fence, &hits);
-    try scanMarkdownReferenceDefinitions(allocator, body, fence, &hits);
-    try scanHtmlImages(allocator, body, fence, &hits);
-    std.mem.sort(LocalMediaHit, hits.items, {}, struct {
-        fn less(_: void, a: LocalMediaHit, b: LocalMediaHit) bool {
+
+    var i: usize = 0;
+    while (i < body.len) {
+        var consumed: usize = 0;
+        const prot = protection[i];
+
+        if (options.include_wiki and i + 3 < body.len and body[i] == '!' and body[i + 1] == '[' and body[i + 2] == '[') {
+            if (parseWikiReference(body, i, true, prot)) |hit| {
+                try hits.append(allocator, hit);
+                consumed = hit.end;
+            }
+        } else if (options.include_wiki and i + 2 < body.len and body[i] == '[' and body[i + 1] == '[') {
+            if (parseWikiReference(body, i, false, prot)) |hit| {
+                try hits.append(allocator, hit);
+                consumed = hit.end;
+            }
+        } else if (i + 1 < body.len and body[i] == '!' and body[i + 1] == '[') {
+            if (parseMarkdownInlineOrReferenceUsage(body, i, true, protection)) |parsed| {
+                if (parsed.reference_label) |label| {
+                    if (prot == .active and options.include_reference_definitions) {
+                        const normalized = try normalizeReferenceLabel(label_allocator, label);
+                        if (normalized.len > 0 and !labelListContains(used_reference_labels.items, normalized)) {
+                            try used_reference_labels.append(label_allocator, normalized);
+                        }
+                    }
+                } else if (options.include_markdown_inline_images) {
+                    try hits.append(allocator, parsed.hit.?);
+                }
+                consumed = parsed.consumed_end;
+            }
+        } else if (body[i] == '[') {
+            if (parseMarkdownInlineOrReferenceUsage(body, i, false, protection)) |parsed| {
+                if (parsed.reference_label == null and options.include_markdown_inline_links) {
+                    try hits.append(allocator, parsed.hit.?);
+                }
+                consumed = parsed.consumed_end;
+            }
+        } else if (options.include_html_img and body[i] == '<') {
+            if (parseHtmlImg(body, i, prot)) |hit| {
+                try hits.append(allocator, hit);
+                consumed = hit.end;
+            }
+        }
+
+        i = if (consumed > i) consumed else i + 1;
+    }
+
+    if (options.include_reference_definitions and used_reference_labels.items.len > 0) {
+        var line_start: usize = 0;
+        while (line_start < body.len) {
+            var line_end = line_start;
+            while (line_end < body.len and body[line_end] != '\n') line_end += 1;
+            const raw_end = if (line_end < body.len) line_end + 1 else line_end;
+            if (parseReferenceDefinitionLine(body, line_start, line_end)) |parsed| {
+                const normalized = try normalizeReferenceLabel(label_allocator, parsed.label);
+                if (labelListContains(used_reference_labels.items, normalized)) {
+                    try hits.append(allocator, .{
+                        .kind = .markdown_reference_definition,
+                        .start = line_start,
+                        .end = raw_end,
+                        .target_start = parsed.target_start,
+                        .target_end = parsed.target_end,
+                        .target = body[parsed.target_start..parsed.target_end],
+                        .protection = protection[line_start],
+                    });
+                }
+            }
+            line_start = raw_end;
+        }
+    }
+
+    std.mem.sort(MarkdownReferenceHit, hits.items, {}, struct {
+        fn less(_: void, a: MarkdownReferenceHit, b: MarkdownReferenceHit) bool {
             return a.start < b.start;
         }
     }.less);
     return try hits.toOwnedSlice(allocator);
+}
+
+// Compatibility-shaped media hit used by the emitters while their semantic
+// rewrite policies remain mode-specific. Scanning itself is shared above.
+pub const LocalMediaHitKind = enum {
+    markdown_inline_image,
+    markdown_reference_definition,
+    html_img,
+};
+
+pub const LocalMediaHit = struct {
+    kind: LocalMediaHitKind,
+    start: usize,
+    end: usize,
+    target_start: usize,
+    target_end: usize,
+    target: []const u8,
+    protection: MarkdownProtection,
+};
+
+pub fn scanLocalMediaReferences(allocator: std.mem.Allocator, body: []const u8, include_inline_images: bool) ![]LocalMediaHit {
+    const scanned = try scanMarkdownReferences(allocator, body, .{
+        .include_markdown_inline_images = include_inline_images,
+        .include_reference_definitions = true,
+        .include_html_img = true,
+    });
+    defer allocator.free(scanned);
+
+    var out: std.ArrayList(LocalMediaHit) = .empty;
+    errdefer out.deinit(allocator);
+    for (scanned) |hit| {
+        const kind: LocalMediaHitKind = switch (hit.kind) {
+            .markdown_inline_image => .markdown_inline_image,
+            .markdown_reference_definition => .markdown_reference_definition,
+            .html_img => .html_img,
+            else => continue,
+        };
+        try out.append(allocator, .{
+            .kind = kind,
+            .start = hit.start,
+            .end = hit.end,
+            .target_start = hit.target_start,
+            .target_end = hit.target_end,
+            .target = hit.target,
+            .protection = hit.protection,
+        });
+    }
+    return try out.toOwnedSlice(allocator);
 }
 
 test "planner duplicates shared sources only within one page and sanitizes paths" {
@@ -676,5 +1194,154 @@ test "scanLocalMediaReferences finds inline, reference, and HTML image targets" 
     try std.testing.expectEqual(LocalMediaHitKind.markdown_reference_definition, hits[2].kind);
     try std.testing.expectEqualStrings("assets/three.png", hits[2].target);
     try std.testing.expectEqualStrings("assets/four.png", hits[3].target);
-    try std.testing.expect(hits[4].in_fence);
+    try std.testing.expect(hits[4].protection != .active);
+}
+
+test "reference interpretation classification and decoding matrix" {
+    const a = std.testing.allocator;
+    const Case = struct {
+        input: []const u8,
+        class: ReferenceClass,
+        decoded: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .input = "https://example.test/x.png", .class = .external_uri, .decoded = "https://example.test/x.png" },
+        .{ .input = "HTTPS://example.test/x.png", .class = .external_uri, .decoded = "HTTPS://example.test/x.png" },
+        .{ .input = "ftp://example.test/x.png", .class = .external_uri, .decoded = "ftp://example.test/x.png" },
+        .{ .input = "BLOB:abc123", .class = .external_uri, .decoded = "BLOB:abc123" },
+        .{ .input = "data:image/png;base64,aa", .class = .external_uri, .decoded = "data:image/png;base64,aa" },
+        .{ .input = "x-custom+v1:thing", .class = .external_uri, .decoded = "x-custom+v1:thing" },
+        .{ .input = "//cdn.example.test/x.png", .class = .protocol_relative_uri, .decoded = "//cdn.example.test/x.png" },
+        .{ .input = "#local-fragment", .class = .fragment, .decoded = "#local-fragment" },
+        .{ .input = "C:/Windows/win.ini", .class = .unsafe_drive, .decoded = "C:/Windows/win.ini" },
+        .{ .input = "c:Windows/win.ini", .class = .unsafe_drive, .decoded = "c:Windows/win.ini" },
+        .{ .input = "/etc/passwd", .class = .unsafe_absolute, .decoded = "/etc/passwd" },
+        .{ .input = "assets\\pic.png", .class = .unsafe_windows_separator, .decoded = "assets\\pic.png" },
+        .{ .input = "../assets/pic.png", .class = .local_path, .decoded = "../assets/pic.png" },
+        .{ .input = "plus+one.png", .class = .local_path, .decoded = "plus+one.png" },
+        .{ .input = "plus%20one.png", .class = .local_path, .decoded = "plus one.png" },
+        .{ .input = "bad%zz.png", .class = .local_path, .decoded = "bad%zz.png" },
+        .{ .input = "bad%4.png", .class = .local_path, .decoded = "bad%4.png" },
+        .{ .input = "%2fetc/passwd", .class = .unsafe_absolute, .decoded = "/etc/passwd" },
+    };
+    for (cases) |case| {
+        const ref = try interpretReference(a, case.input);
+        defer a.free(ref.decoded);
+        try std.testing.expectEqual(case.class, ref.class);
+        try std.testing.expectEqualStrings(case.decoded, ref.decoded);
+    }
+
+    const query = try interpretReference(a, "image.png?x=1#frag");
+    defer a.free(query.decoded);
+    try std.testing.expect(query.has_raw_query);
+    try std.testing.expect(query.has_raw_fragment);
+    const encoded = try interpretReference(a, "image%3Fx%23y.png");
+    defer a.free(encoded.decoded);
+    try std.testing.expect(!encoded.has_raw_query);
+    try std.testing.expect(!encoded.has_raw_fragment);
+    try std.testing.expectEqualStrings("image?x#y.png", encoded.decoded);
+}
+
+test "markdown scanner protection matrix covers fences inline code and false skips" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const Case = struct {
+        input: []const u8,
+        active_targets: []const u8,
+        protected_targets: []const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .input = "```\n![x](fenced.png)\n```\n![x](active.png)",
+            .active_targets = "active.png",
+            .protected_targets = "fenced.png",
+        },
+        .{
+            .input = "~~~markdown\n![x](fenced.png)\n~~~\n![x](active.png)",
+            .active_targets = "active.png",
+            .protected_targets = "fenced.png",
+        },
+        .{
+            .input = "````markdown\n![x](fenced-one.png)\n```\n![x](fenced-two.png)\n````\n![x](active.png)",
+            .active_targets = "active.png",
+            .protected_targets = "fenced-one.png;fenced-two.png",
+        },
+        .{
+            .input = "```\n![x](fenced.png)\n````\n![x](active.png)",
+            .active_targets = "active.png",
+            .protected_targets = "fenced.png",
+        },
+        .{
+            .input = "`![x](code.png)` ![x](active.png)",
+            .active_targets = "active.png",
+            .protected_targets = "code.png",
+        },
+        .{
+            .input = "``![x](code.png)`still-code` `` ![x](active.png)",
+            .active_targets = "active.png",
+            .protected_targets = "code.png",
+        },
+        .{
+            .input = "prefix ``` not-a-fence\n![x](active.png)",
+            .active_targets = "active.png",
+            .protected_targets = "",
+        },
+        .{
+            .input = "prefix `unclosed-code\n![x](active.png)",
+            .active_targets = "active.png",
+            .protected_targets = "",
+        },
+        .{
+            .input = "prefix \\`escaped-opening ![x](active-inline.png)` more\n![x](active-after.png)",
+            .active_targets = "active-inline.png;active-after.png",
+            .protected_targets = "",
+        },
+        .{
+            .input = "![`]`x](assets/alt-code.png)",
+            .active_targets = "assets/alt-code.png",
+            .protected_targets = "",
+        },
+    };
+
+    for (cases) |case| {
+        const hits = try scanLocalMediaReferences(a, case.input, true);
+        var active_count: usize = 0;
+        var protected_count: usize = 0;
+        for (hits) |hit| {
+            if (hit.protection != .active) {
+                protected_count += 1;
+                try std.testing.expect(std.mem.indexOf(u8, case.protected_targets, hit.target) != null);
+            } else {
+                active_count += 1;
+                try std.testing.expect(std.mem.indexOf(u8, case.active_targets, hit.target) != null);
+            }
+        }
+        var expected_active: usize = 0;
+        var it = std.mem.splitScalar(u8, case.active_targets, ';');
+        while (it.next()) |part| {
+            if (part.len > 0) expected_active += 1;
+        }
+        var expected_protected: usize = 0;
+        var pit = std.mem.splitScalar(u8, case.protected_targets, ';');
+        while (pit.next()) |part| {
+            if (part.len > 0) expected_protected += 1;
+        }
+        try std.testing.expectEqual(expected_active, active_count);
+        try std.testing.expectEqual(expected_protected, protected_count);
+    }
+}
+
+test "markdown scanner ignores reference definitions used only inside code" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const coded = "`<![x][hero]>`\n[hero]: assets/no.png";
+    const coded_hits = try scanLocalMediaReferences(a, coded, true);
+    try std.testing.expectEqual(@as(usize, 0), coded_hits.len);
+
+    const mixed = "`![x][unused]`\n![x][hero]\n[hero]: assets/yes.png\n[unused]: assets/no.png";
+    const mixed_hits = try scanLocalMediaReferences(a, mixed, true);
+    try std.testing.expectEqual(@as(usize, 1), mixed_hits.len);
+    try std.testing.expectEqualStrings("assets/yes.png", mixed_hits[0].target);
 }

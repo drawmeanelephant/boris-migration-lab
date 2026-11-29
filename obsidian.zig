@@ -590,107 +590,36 @@ pub const WikiHit = struct {
     in_fence: bool,
 };
 
-fn scanFenceMap(body: []const u8, allocator: std.mem.Allocator) ![]bool {
-    const map = try allocator.alloc(bool, body.len);
-    @memset(map, false);
-    var i: usize = 0;
-    var in_fence = false;
-    while (i < body.len) {
-        if (i + 2 < body.len and body[i] == '`' and body[i + 1] == '`' and body[i + 2] == '`') {
-            // toggle fence at line-ish triple backtick
-            in_fence = !in_fence;
-            map[i] = in_fence;
-            map[i + 1] = in_fence;
-            map[i + 2] = in_fence;
-            i += 3;
-            continue;
-        }
-        map[i] = in_fence;
-        i += 1;
-    }
-    return map;
-}
-
 pub fn scanWikiHits(allocator: std.mem.Allocator, body: []const u8) ![]WikiHit {
-    const fence = try scanFenceMap(body, allocator);
-    defer allocator.free(fence);
+    const scanned = try page_assets.scanMarkdownReferences(allocator, body, .{
+        .include_wiki = true,
+        .include_markdown_inline_images = false,
+        .include_reference_definitions = false,
+        .include_html_img = false,
+    });
+    defer allocator.free(scanned);
 
     var hits: std.ArrayList(WikiHit) = .empty;
     errdefer hits.deinit(allocator);
-
-    var i: usize = 0;
-    while (i < body.len) {
-        const is_embed = i + 3 < body.len and body[i] == '!' and body[i + 1] == '[' and body[i + 2] == '[';
-        const is_link = i + 2 < body.len and body[i] == '[' and body[i + 1] == '[';
-        if (!is_embed and !is_link) {
-            i += 1;
-            continue;
-        }
-        const start = i;
-        const open_end = if (is_embed) i + 3 else i + 2;
-        var j = open_end;
-        while (j + 1 < body.len and !(body[j] == ']' and body[j + 1] == ']')) : (j += 1) {
-            if (body[j] == '\n') break; // wiki links are single-line in practice
-        }
-        if (j + 1 >= body.len or body[j] != ']' or body[j + 1] != ']') {
-            i = open_end;
-            continue;
-        }
-        const inner = body[open_end..j];
-        const end = j + 2;
-        const in_fence = fence[start];
-
-        var target = inner;
-        var alias: ?[]const u8 = null;
-        var fragment: ?[]const u8 = null;
-        var has_hb = false;
-        var has_size = false;
-
-        if (std.mem.indexOfScalar(u8, inner, '|')) |pipe| {
-            target = inner[0..pipe];
-            const after = inner[pipe + 1 ..];
-            // embed size: digits only after |
-            var all_digit = after.len > 0;
-            for (after) |c| {
-                if (c < '0' or c > '9') {
-                    all_digit = false;
-                    break;
-                }
-            }
-            if (is_embed and all_digit) {
-                has_size = true;
-                alias = null;
-            } else {
-                alias = after;
-            }
-        }
-        // strip fragment from target
-        if (std.mem.indexOfScalar(u8, target, '#')) |hash| {
-            fragment = target[hash + 1 ..];
-            target = target[0..hash];
-            has_hb = true;
-        }
-        // block-only form rare; also target may include ^ in fragment already
-        if (fragment) |f| {
-            if (f.len > 0) has_hb = true;
-        }
-
-        target = trimSpace(target);
-        if (alias) |a| alias = trimSpace(a);
-
+    for (scanned) |hit| {
+        const is_embed = switch (hit.kind) {
+            .wiki_embed => true,
+            .wiki_link => false,
+            else => continue,
+        };
         try hits.append(allocator, .{
             .is_embed = is_embed,
-            .raw_inner = inner,
-            .target = target,
-            .alias = alias,
-            .fragment = fragment,
-            .has_heading_or_block = has_hb,
-            .has_size_param = has_size,
-            .start = start,
-            .end = end,
-            .in_fence = in_fence,
+            .raw_inner = hit.raw_inner,
+            .target = hit.target,
+            .alias = hit.alias,
+            .fragment = hit.fragment,
+            .has_heading_or_block = hit.has_heading_or_block,
+            .has_size_param = hit.has_size_param,
+            .start = hit.start,
+            .end = hit.end,
+            // Historical field name: the shared scanner also marks inline code.
+            .in_fence = hit.protection != .active,
         });
-        i = end;
     }
     return try hits.toOwnedSlice(allocator);
 }
@@ -1034,7 +963,7 @@ fn exactAttachment(index: *const Index, normalized_path: []const u8) ?*const Att
 }
 
 fn normalizeMediaCandidate(allocator: std.mem.Allocator, base_dir: []const u8, target: []const u8) !?[]u8 {
-    return page_assets.normalizeInRoot(allocator, base_dir, target) catch |err| switch (err) {
+    return page_assets.normalizeReferenceInRoot(allocator, base_dir, target) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return null,
     };
@@ -1079,24 +1008,6 @@ fn resolveAttachmentTarget(
     if (n == 1) return .{ .attachment = matches[0] };
     if (n > 1) return .ambiguous;
     return .unresolved;
-}
-
-fn isExternalMediaTarget(target: []const u8) bool {
-    const t = trimSpace(target);
-    if (t.len == 0) return true;
-    if (t[0] == '#') return true;
-    return std.mem.startsWith(u8, t, "http://") or
-        std.mem.startsWith(u8, t, "https://") or
-        std.mem.startsWith(u8, t, "data:") or
-        std.mem.startsWith(u8, t, "blob:") or
-        std.mem.startsWith(u8, t, "mailto:");
-}
-
-fn plannedCopyForSource(planner: *const page_assets.Planner, source_path: []const u8) ?page_assets.AssetCopy {
-    for (planner.copies.items) |copy| {
-        if (std.mem.eql(u8, copy.source_path, source_path)) return copy;
-    }
-    return null;
 }
 
 fn appendMediaRewriteFinding(
@@ -1153,26 +1064,34 @@ fn rewriteLocalMediaForms(
         const raw = body[hit.start..hit.end];
         const target = hit.target;
 
-        if (hit.in_fence) {
+        if (hit.protection != .active) {
             try out.appendSlice(allocator, raw);
-            try appendMediaRewriteFinding(allocator, findings, source_path, raw, target, .skipped_fence, null, "inside fenced code; left unchanged");
+            try appendMediaRewriteFinding(allocator, findings, source_path, raw, target, .skipped_fence, null, "inside fenced or inline code; left unchanged");
             continue;
         }
 
-        const decoded = try page_assets.percentDecodeAlloc(allocator, target);
-        if (isExternalMediaTarget(decoded)) {
-            try out.appendSlice(allocator, raw);
-            continue;
-        }
-
-        if (std.mem.indexOfAny(u8, decoded, "?#") != null) {
-            try out.appendSlice(allocator, raw);
-            class = ConversionClass.worse(class, .human_review);
-            try appendMediaRewriteFinding(allocator, findings, source_path, raw, target, .unresolved, null, "query or fragment in local media reference is unsupported; left unchanged");
-            try hazards.append(allocator, .{ .kind = .unresolved_link, .source_path = source_path, .detail = try allocator.dupe(u8, raw) });
-            continue;
-        }
-        const resolution = try resolveAttachmentTarget(allocator, index, source_path, decoded, false);
+        const interpreted = switch (try page_assets.interpretLocalReference(allocator, target)) {
+            .external_or_special => {
+                try out.appendSlice(allocator, raw);
+                continue;
+            },
+            .unsafe_reference => {
+                try out.appendSlice(allocator, raw);
+                class = ConversionClass.worse(class, .human_review);
+                try appendMediaRewriteFinding(allocator, findings, source_path, raw, target, .unresolved, null, "unsafe absolute, drive-prefixed, or Windows-separator media reference refused; left unchanged");
+                try hazards.append(allocator, .{ .kind = .unresolved_link, .source_path = source_path, .detail = try allocator.dupe(u8, raw) });
+                continue;
+            },
+            .unsupported_query_fragment => {
+                try out.appendSlice(allocator, raw);
+                class = ConversionClass.worse(class, .human_review);
+                try appendMediaRewriteFinding(allocator, findings, source_path, raw, target, .unresolved, null, "query or fragment in local media reference is unsupported; left unchanged");
+                try hazards.append(allocator, .{ .kind = .unresolved_link, .source_path = source_path, .detail = try allocator.dupe(u8, raw) });
+                continue;
+            },
+            .local => |ref| ref,
+        };
+        const resolution = try resolveAttachmentTarget(allocator, index, source_path, interpreted.decoded, false);
         switch (resolution) {
             .attachment => |a| {
                 try referenced_assets.append(allocator, a.vault_path);
@@ -1182,12 +1101,12 @@ fn rewriteLocalMediaForms(
                     try out.appendSlice(allocator, rel);
                     try out.appendSlice(allocator, body[hit.target_end..hit.end]);
                     class = ConversionClass.worse(class, .transformed);
-                    const copy = plannedCopyForSource(asset_planner, a.vault_path).?;
+                    const copy = asset_planner.copyForSource(a.vault_path).?;
                     try appendMediaRewriteFinding(allocator, findings, source_path, raw, target, .resolved, copy.output_path, "local media reference rewritten to page-local asset");
                 } else {
                     try out.appendSlice(allocator, raw);
                     class = ConversionClass.worse(class, .human_review);
-                    const copy = plannedCopyForSource(asset_planner, a.vault_path).?;
+                    const copy = asset_planner.copyForSource(a.vault_path).?;
                     const note = try std.fmt.allocPrint(allocator, "page-local media copy rejected: {s}", .{copy.status});
                     try appendMediaRewriteFinding(allocator, findings, source_path, raw, target, .media_copy_rejected, null, note);
                     try hazards.append(allocator, .{ .kind = .unresolved_link, .source_path = source_path, .detail = try allocator.dupe(u8, raw) });
@@ -1208,7 +1127,7 @@ fn rewriteLocalMediaForms(
             .unresolved => {
                 try out.appendSlice(allocator, raw);
                 class = ConversionClass.worse(class, .human_review);
-                const note = if (page_assets.isTraversalShapedTarget(decoded))
+                const note = if (interpreted.traversal_shaped)
                     "traversal-shaped local media target did not resolve exactly; basename fallback refused"
                 else
                     "unresolved local media target; left unchanged";
@@ -1266,7 +1185,7 @@ fn rewriteBody(
                 .target = try allocator.dupe(u8, hit.target),
                 .status = .skipped_fence,
                 .is_embed = hit.is_embed,
-                .note = "inside fenced code; left unchanged",
+                .note = "inside fenced or inline code; left unchanged",
             });
             continue;
         }
@@ -1332,7 +1251,59 @@ fn rewriteBody(
         // Try attachment first for embeds, then page; for links try page then attachment
         if (hit.is_embed) {
             var attach: ?*const AttachEntry = null;
-            switch (try resolveAttachmentTarget(allocator, index, source_path, hit.target, true)) {
+            const interpreted = switch (try page_assets.interpretLocalReference(allocator, hit.target)) {
+                .unsafe_reference => {
+                    try out.appendSlice(allocator, raw_full);
+                    class = ConversionClass.worse(class, .human_review);
+                    try findings.append(allocator, .{
+                        .source_path = source_path,
+                        .raw = try allocator.dupe(u8, raw_full),
+                        .target = try allocator.dupe(u8, hit.target),
+                        .status = .unresolved,
+                        .is_embed = true,
+                        .note = "unsafe absolute, drive-prefixed, or Windows-separator attachment reference refused",
+                    });
+                    try hazards.append(allocator, .{
+                        .kind = .unresolved_link,
+                        .source_path = source_path,
+                        .detail = try allocator.dupe(u8, raw_full),
+                    });
+                    continue;
+                },
+                .external_or_special => {
+                    try out.appendSlice(allocator, raw_full);
+                    class = ConversionClass.worse(class, .human_review);
+                    try findings.append(allocator, .{
+                        .source_path = source_path,
+                        .raw = try allocator.dupe(u8, raw_full),
+                        .target = try allocator.dupe(u8, hit.target),
+                        .status = .unresolved,
+                        .is_embed = true,
+                        .note = "non-local embed target left unchanged",
+                    });
+                    continue;
+                },
+                .unsupported_query_fragment => {
+                    try out.appendSlice(allocator, raw_full);
+                    class = ConversionClass.worse(class, .human_review);
+                    try findings.append(allocator, .{
+                        .source_path = source_path,
+                        .raw = try allocator.dupe(u8, raw_full),
+                        .target = try allocator.dupe(u8, hit.target),
+                        .status = .unresolved,
+                        .is_embed = true,
+                        .note = "query or fragment in attachment reference is unsupported; left unchanged",
+                    });
+                    try hazards.append(allocator, .{
+                        .kind = .unresolved_link,
+                        .source_path = source_path,
+                        .detail = try allocator.dupe(u8, raw_full),
+                    });
+                    continue;
+                },
+                .local => |ref| ref,
+            };
+            switch (try resolveAttachmentTarget(allocator, index, source_path, interpreted.decoded, true)) {
                 .attachment => |a| attach = a,
                 .ambiguous => {
                     try out.appendSlice(allocator, raw_full);
@@ -1373,7 +1344,7 @@ fn rewriteBody(
                 .unresolved => {
                     try out.appendSlice(allocator, raw_full);
                     class = ConversionClass.worse(class, .human_review);
-                    const note = if (page_assets.isTraversalShapedTarget(hit.target))
+                    const note = if (interpreted.traversal_shaped)
                         "traversal-shaped attachment target did not resolve exactly; basename fallback refused"
                     else
                         "unresolved attachment target";
@@ -1400,7 +1371,7 @@ fn rewriteBody(
                 if (rel_opt == null) {
                     try out.appendSlice(allocator, raw_full);
                     class = ConversionClass.worse(class, .human_review);
-                    const copy = asset_planner.copies.items[asset_planner.copies.items.len - 1];
+                    const copy = asset_planner.copyForSource(a.vault_path).?;
                     try findings.append(allocator, .{
                         .source_path = source_path,
                         .raw = try allocator.dupe(u8, raw_full),
@@ -1438,7 +1409,7 @@ fn rewriteBody(
                     try out.appendSlice(allocator, ")");
                 }
                 class = ConversionClass.worse(class, .transformed);
-                const copy = asset_planner.copies.items[asset_planner.copies.items.len - 1];
+                const copy = asset_planner.copyForSource(a.vault_path).?;
                 try findings.append(allocator, .{
                     .source_path = source_path,
                     .raw = try allocator.dupe(u8, raw_full),
@@ -2875,4 +2846,111 @@ test "fixture: obsidian media exact paths, traversal refusal, and common image f
     try std.testing.expect(std.mem.indexOf(u8, report, "unsafe absolute or root-escaping attachment reference refused") != null);
     try std.testing.expect(std.mem.indexOf(u8, report, "local media reference rewritten to page-local asset") != null);
     try std.testing.expect(std.mem.indexOf(u8, report, "basename fallback refused") != null);
+}
+
+fn expectReportLinkResolved(report: []const u8, allocator: std.mem.Allocator, raw: []const u8, resolved_to: []const u8) !void {
+    const raw_needle = try std.fmt.allocPrint(allocator, "\"raw\": \"{s}\"", .{raw});
+    defer allocator.free(raw_needle);
+    const resolved_needle = try std.fmt.allocPrint(allocator, "\"resolved_to\": \"{s}\"", .{resolved_to});
+    defer allocator.free(resolved_needle);
+    const pos = std.mem.indexOf(u8, report, raw_needle) orelse return error.TestUnexpectedResult;
+    const end = std.mem.indexOfPos(u8, report, pos, "\n    }") orelse report.len;
+    try std.testing.expect(std.mem.indexOf(u8, report[pos..end], resolved_needle) != null);
+}
+
+test "fixture: obsidian external schemes and drive references never resolve by basename" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const vault = "fixtures/.test-obsidian-reference-boundary";
+    const out = "fixtures/.test-obsidian-reference-boundary-out";
+    Io.Dir.cwd().deleteTree(io, vault) catch {};
+    Io.Dir.cwd().deleteTree(io, out) catch {};
+    defer Io.Dir.cwd().deleteTree(io, vault) catch {};
+    defer Io.Dir.cwd().deleteTree(io, out) catch {};
+
+    try Io.Dir.cwd().createDirPath(io, vault ++ "/Notes");
+    try Io.Dir.cwd().createDirPath(io, vault ++ "/Attachments");
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/Attachments/evil.png", .data = "evil" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/Attachments/proto.png", .data = "proto" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/win.ini", .data = "drive" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/Notes/Page.md", .data =
+        \\# Page
+        \\
+        \\Inline: ![evil](HTTPS://evil.test/evil.png)
+        \\HTML: <img src="ftp://evil.test/proto.png">
+        \\Ref: ![ref][blob]
+        \\Proto: ![proto](//evil.test/proto.png)
+        \\Drive inline: ![drive](C:/Windows/win.ini)
+        \\Drive wiki: ![[C:/Windows/win.ini]]
+        \\
+        \\[blob]: BLOB:evil.png
+        \\
+    });
+
+    try run(io, gpa, .{ .vault_dir = vault, .out_dir = out, .quiet = true });
+    var root = try Io.Dir.cwd().openDir(io, out, .{});
+    defer root.close(io);
+    const page = try readFileAlloc(io, root, "content/Notes/Page.md", gpa);
+    defer gpa.free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![evil](HTTPS://evil.test/evil.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<img src=\"ftp://evil.test/proto.png\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "[blob]: BLOB:evil.png") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![proto](//evil.test/proto.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![drive](C:/Windows/win.ini)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![[C:/Windows/win.ini]]") != null);
+    try std.testing.expect(!pathExists(io, root, "content/Notes/Page.assets/Attachments/evil.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Notes/Page.assets/Attachments/proto.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Notes/Page.assets/win.ini"));
+}
+
+test "fixture: obsidian wiki scanner fences inline code false-skip and A/B/A evidence" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const vault = "fixtures/.test-obsidian-code-scan";
+    const out = "fixtures/.test-obsidian-code-scan-out";
+    Io.Dir.cwd().deleteTree(io, vault) catch {};
+    Io.Dir.cwd().deleteTree(io, out) catch {};
+    defer Io.Dir.cwd().deleteTree(io, vault) catch {};
+    defer Io.Dir.cwd().deleteTree(io, out) catch {};
+
+    try Io.Dir.cwd().createDirPath(io, vault ++ "/Notes");
+    for ([_][]const u8{ "active.png", "after.png", "fenced.png", "code.png", "a.png", "b.png" }) |name| {
+        const source_file = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ vault, name });
+        defer gpa.free(source_file);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = source_file, .data = name });
+    }
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/Notes/Page.md", .data =
+        \\# Page
+        \\
+        \\![[active.png]]
+        \\~~~markdown
+        \\![[fenced.png]]
+        \\~~~
+        \\`![[code.png]]`
+        \\prefix ``` this triple-backtick run is inline text, not a fence
+        \\![[after.png]]
+        \\A1: ![[a.png|one]]
+        \\B: ![[b.png|two]]
+        \\A2: ![[a.png|three]]
+        \\
+    });
+
+    try run(io, gpa, .{ .vault_dir = vault, .out_dir = out, .quiet = true });
+    var root = try Io.Dir.cwd().openDir(io, out, .{});
+    defer root.close(io);
+    try std.testing.expect(pathExists(io, root, "content/Notes/Page.assets/active.png"));
+    try std.testing.expect(pathExists(io, root, "content/Notes/Page.assets/after.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Notes/Page.assets/fenced.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Notes/Page.assets/code.png"));
+
+    const page = try readFileAlloc(io, root, "content/Notes/Page.md", gpa);
+    defer gpa.free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "`![[code.png]]`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![[after.png]]") == null);
+
+    const report = try readFileAlloc(io, root, "report.json", gpa);
+    defer gpa.free(report);
+    try expectReportLinkResolved(report, gpa, "![[a.png|one]]", "content/Notes/Page.assets/a.png");
+    try expectReportLinkResolved(report, gpa, "![[b.png|two]]", "content/Notes/Page.assets/b.png");
+    try expectReportLinkResolved(report, gpa, "![[a.png|three]]", "content/Notes/Page.assets/a.png");
 }

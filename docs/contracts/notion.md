@@ -118,17 +118,23 @@ frontmatter.
 ## Links and media
 
 Inline Markdown links and images, reference-style image definitions, and HTML
-`<img src>` references are scanned outside fenced code. External and special
-targets are left unchanged. Local targets are percent-decoded and normalized
-for lookup; valid internal `..` segments may resolve to exact in-root export
-paths. Exact normalized paths win before basename fallback, while absolute or
-root-escaping references are refused and traversal-shaped references never use
-basename fallback. Unique pages become Boris wiki-links, and unique media
-paths become sibling references into the referencing page's `<stem>.assets/`
-tree. Ambiguous, missing, unsafe, or unsupported local references remain raw
-and carry explicit report/human-review evidence. Shared media is duplicated
-once per referencing page. Unreferenced inventoried media is evidence-only and
-is not copied. The schema 2 `media_manifest.json` records source paths,
+`<img src>` references are scanned by the shared `page_assets.zig` lexer. The
+lexer handles backtick/tilde fenced code, variable-length closing fences, and
+exact-length inline code spans; protected forms are never rewritten or copied,
+while unclosed backtick runs cannot suppress later active references. External
+and special targets are left unchanged. Local targets use shared path-style
+percent decoding (`+` remains plus; malformed percent sequences remain
+literal), generic case-insensitive URI-scheme classification, and validation
+before any page-relative join. Valid internal `..` segments may resolve to
+exact in-root export paths. Exact normalized paths win before basename
+fallback, while absolute, drive-prefixed, Windows-separator, or root-escaping
+references are refused and traversal-shaped references never use basename
+fallback. Unique pages become Boris wiki-links, and unique media paths become
+sibling references into the referencing page's `<stem>.assets/` tree.
+Ambiguous, missing, unsafe, or unsupported local references remain raw and
+carry explicit report/human-review evidence. Shared media is duplicated once
+per referencing page. Unreferenced inventoried media is evidence-only and is
+not copied. The schema 2 `media_manifest.json` records source paths,
 referenced/copied state, and every per-page copy. See
 [page-local-media.md](page-local-media.md).
 
