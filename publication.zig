@@ -180,12 +180,11 @@ fn hasPathPrefix(path: []const u8, prefix: []const u8) bool {
     return equal and (path.len == prefix.len or prefix.len == 1 or path[prefix.len] == '/');
 }
 
-fn rejectSymlinkAlongPath(
+pub fn findSymlinkAlongPath(
     io: Io,
     allocator: std.mem.Allocator,
     path: []const u8,
-    comptime err: anyerror,
-) !void {
+) !?[]u8 {
     var normalized = try allocator.dupe(u8, path);
     defer allocator.free(normalized);
     for (normalized) |*c| {
@@ -204,11 +203,24 @@ fn rejectSymlinkAlongPath(
             !(progressive.len == 1 and progressive[0] == '/'))
         {
             if (Io.Dir.cwd().statFile(io, progressive, .{ .follow_symlinks = false })) |stat| {
-                if (stat.kind == .sym_link) return err;
+                if (stat.kind == .sym_link) return try allocator.dupe(u8, progressive);
             } else |_| {}
         }
         if (slash == normalized.len) break;
         start = slash + 1;
+    }
+    return null;
+}
+
+fn rejectSymlinkAlongPath(
+    io: Io,
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    comptime err: anyerror,
+) !void {
+    if (try findSymlinkAlongPath(io, allocator, path)) |component| {
+        allocator.free(component);
+        return err;
     }
 }
 

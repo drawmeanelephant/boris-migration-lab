@@ -100,6 +100,9 @@ pub const Options = struct {
     help: bool = false,
     version: bool = false,
     quiet: bool = false,
+    list_modes: bool = false,
+    json: bool = false,
+    progress_json: bool = false,
     mode: Mode = .astro,
     mode_explicit: bool = false,
     /// Astro project/export root to scan (relative to cwd unless absolute).
@@ -154,11 +157,34 @@ pub const Options = struct {
     content_dir: ?[]const u8 = null,
 };
 
+pub const ModeKind = enum { inventory, emit, utility, plan, apply };
+pub const PathKind = enum { file, dir };
+pub const FlagValue = enum { none, string, integer };
+
+pub const Flag = struct {
+    flag: []const u8,
+    required: bool,
+    value: FlagValue = .string,
+    input: ?PathKind = null,
+    output: ?PathKind = null,
+    extension: ?[]const u8 = null,
+};
+
 pub const Entry = struct {
     tag: Mode,
     /// Canonical name first, then aliases; names[0] fills the --mode=MODE list.
     names: []const []const u8,
+    kind: ModeKind,
+    family: []const u8,
+    inventory_mode: ?[]const u8 = null,
+    format_id: []const u8,
+    format_schema: u32,
+    flags: []const Flag,
+    writes: []const []const u8,
 };
+
+const root_required: Flag = .{ .flag = "--root", .required = true, .input = .dir };
+const out_required: Flag = .{ .flag = "--out", .required = true, .output = .dir };
 
 /// Table order is the --mode=MODE usage order (canonical name, " | "-joined).
 /// Dispatch resolves each tag's runner by name: `fn run_<tag>(io, a, opts) u8`.
@@ -167,41 +193,485 @@ pub const Entry = struct {
 /// `instagram`/`filed_scan` module tests into `zig build test` (they are
 /// deliberately excluded — see the pull-in block in main.zig).
 pub const table = [_]Entry{
-    .{ .tag = .astro, .names = &.{"astro"} },
-    .{ .tag = .astro_import_plan, .names = &.{"astro-import-plan"} },
-    .{ .tag = .astro_import_apply, .names = &.{"astro-import-apply"} },
-    .{ .tag = .wordpress, .names = &.{ "wordpress", "wp", "wxr" } },
-    .{ .tag = .wordpress_theme, .names = &.{ "wordpress-theme", "wp-theme", "kubrick-theme" } },
-    .{ .tag = .instagram, .names = &.{ "instagram", "ig", "takeout" } },
-    .{ .tag = .obsidian, .names = &.{ "obsidian", "obs", "vault" } },
-    .{ .tag = .tinderbox_inventory, .names = &.{ "tinderbox-inventory", "tbx-inventory", "tinderbox-inv" } },
-    .{ .tag = .tinderbox, .names = &.{ "tinderbox", "tinderbox-emit", "tbx" } },
-    .{ .tag = .notion, .names = &.{ "notion", "md-csv", "notion-export" } },
-    .{ .tag = .filed, .names = &.{ "filed", "filed-fyi" } },
-    .{ .tag = .filed_scan, .names = &.{"filed-scan"} },
-    .{ .tag = .starlight, .names = &.{ "starlight", "sl", "evcc" } },
-    .{ .tag = .asset_filename, .names = &.{ "asset-filename", "assets", "asset-compat", "filename-compat" } },
-    .{ .tag = .theme_archaeology, .names = &.{ "theme-archaeology", "theme", "theme-arch", "theme-inventory" } },
-    .{ .tag = .theme_materialize, .names = &.{ "theme-materialize", "theme-materialise", "materialize" } },
-    .{ .tag = .link_audit, .names = &.{ "link-audit", "links", "output-audit" } },
-    .{ .tag = .frontmatter_review, .names = &.{ "frontmatter-review", "fm-review", "fmreview" } },
-    .{ .tag = .hugo_inventory, .names = &.{ "hugo-inventory", "hugo-inv" } },
-    .{ .tag = .hugo, .names = &.{ "hugo", "hugo-emit" } },
-    .{ .tag = .jekyll_inventory, .names = &.{ "jekyll-inventory", "jekyll-inv", "jekyll-archaeology" } },
-    .{ .tag = .jekyll, .names = &.{ "jekyll", "jekyll-emit" } },
-    .{ .tag = .ghost_inventory, .names = &.{ "ghost-inventory", "ghost-inv" } },
-    .{ .tag = .ghost, .names = &.{"ghost"} },
-    .{ .tag = .mkdocs_inventory, .names = &.{ "mkdocs-inventory", "mkdocs-inv" } },
-    .{ .tag = .mkdocs, .names = &.{ "mkdocs", "mkdocs-emit" } },
-    .{ .tag = .mastodon_inventory, .names = &.{ "mastodon-inventory", "mastodon-inv", "masto-inventory" } },
-    .{ .tag = .mastodon, .names = &.{ "mastodon", "masto", "mastodon-emit" } },
-    .{ .tag = .atproto, .names = &.{ "atproto", "atproto-emit" } },
-    .{ .tag = .atproto_inventory, .names = &.{ "atproto-inventory", "atproto-inv" } },
-    .{ .tag = .enex_inventory, .names = &.{ "enex-inventory", "enex-inv" } },
-    .{ .tag = .enex, .names = &.{ "enex", "enex-emit" } },
-    .{ .tag = .substack_inventory, .names = &.{ "substack-inventory", "substack-inv" } },
-    .{ .tag = .substack, .names = &.{ "substack", "substack-emit" } },
+    .{
+        .tag = .astro,
+        .names = &.{"astro"},
+        .kind = .inventory,
+        .family = "static-site-generators",
+        .format_id = archaeology.format_id,
+        .format_schema = archaeology.schema_version,
+        .flags = &.{
+            .{ .flag = "--root", .required = false, .input = .dir },
+            out_required,
+        },
+        .writes = &.{ "report.json", "REPORT.md" },
+    },
+    .{
+        .tag = .astro_import_plan,
+        .names = &.{"astro-import-plan"},
+        .kind = .plan,
+        .family = "static-site-generators",
+        .format_id = astro_import_plan.format_id,
+        .format_schema = astro_import_plan.schema_version,
+        .flags = &.{
+            root_required,
+            .{ .flag = "--content-root", .required = true, .input = .dir },
+            .{ .flag = "--project-id", .required = true },
+            .{ .flag = "--previous-manifest", .required = false, .input = .file, .extension = ".json" },
+            out_required,
+        },
+        .writes = &.{ "source_snapshot.json", "import_plan.json", "REPORT.md" },
+    },
+    .{
+        .tag = .astro_import_apply,
+        .names = &.{"astro-import-apply"},
+        .kind = .apply,
+        .family = "static-site-generators",
+        .format_id = "boris-astro-import-apply",
+        .format_schema = 1,
+        .flags = &.{
+            root_required,
+            .{ .flag = "--content-root", .required = true, .input = .dir },
+            .{ .flag = "--project-id", .required = true },
+            .{ .flag = "--plan", .required = true, .input = .file, .extension = ".json" },
+            .{ .flag = "--destination", .required = true, .output = .dir },
+        },
+        .writes = &.{ "content/**", ".boris-astro-import/**" },
+    },
+    .{
+        .tag = .wordpress,
+        .names = &.{ "wordpress", "wp", "wxr" },
+        .kind = .emit,
+        .family = "wordpress",
+        .format_id = wordpress.format_id,
+        .format_schema = wordpress.schema_version,
+        .flags = &.{
+            .{ .flag = "--wxr", .required = true, .input = .file, .extension = ".xml" },
+            .{ .flag = "--media", .required = false, .input = .dir },
+            out_required,
+        },
+        .writes = &.{ "content/**", "media_manifest.json", "report.json", "REPORT.md" },
+    },
+    .{
+        .tag = .wordpress_theme,
+        .names = &.{ "wordpress-theme", "wp-theme", "kubrick-theme" },
+        .kind = .inventory,
+        .family = "wordpress",
+        .format_id = wordpress_theme.format_id,
+        .format_schema = wordpress_theme.schema_version,
+        .flags = &.{ root_required, out_required },
+        .writes = &.{ "inventory.json", "slot_mapping.json", "manual_review.json", "prototype/main.html", "report.json", "REPORT.md" },
+    },
+    .{
+        .tag = .instagram,
+        .names = &.{ "instagram", "ig", "takeout" },
+        .kind = .emit,
+        .family = "social-archives",
+        .format_id = "boris-instagram-migration-lab",
+        .format_schema = 3,
+        .flags = &.{
+            .{ .flag = "--dump", .required = true, .input = .dir },
+            out_required,
+        },
+        .writes = &.{ "content/**", "theme/**", "media_manifest.json", "report.json", "REPORT.md" },
+    },
+    .{
+        .tag = .obsidian,
+        .names = &.{ "obsidian", "obs", "vault" },
+        .kind = .emit,
+        .family = "note-exports",
+        .format_id = obsidian.format_id,
+        .format_schema = obsidian.schema_version,
+        .flags = &.{
+            .{ .flag = "--vault", .required = true, .input = .dir },
+            out_required,
+        },
+        .writes = &.{ "content/**", "assets/**", "attachments_manifest.json", "report.json", "REPORT.md" },
+    },
+    .{
+        .tag = .tinderbox_inventory,
+        .names = &.{ "tinderbox-inventory", "tbx-inventory", "tinderbox-inv" },
+        .kind = .inventory,
+        .family = "note-exports",
+        .format_id = tinderbox.format_id,
+        .format_schema = tinderbox.schema_version,
+        .flags = &.{
+            .{ .flag = "--tbx", .required = true, .input = .file, .extension = ".tbx" },
+            out_required,
+        },
+        .writes = &.{ "inventory.json", "INVENTORY.md" },
+    },
+    .{
+        .tag = .tinderbox,
+        .names = &.{ "tinderbox", "tinderbox-emit", "tbx" },
+        .kind = .emit,
+        .family = "note-exports",
+        .inventory_mode = "tinderbox-inventory",
+        .format_id = tinderbox.format_id,
+        .format_schema = tinderbox.schema_version,
+        .flags = &.{
+            .{ .flag = "--tbx", .required = true, .input = .file, .extension = ".tbx" },
+            .{ .flag = "--gate", .required = false, .value = .none },
+            .{ .flag = "--relation-kinds", .required = false },
+            .{ .flag = "--relation-map", .required = false },
+            out_required,
+        },
+        .writes = &.{ "content/**", "report.json", "REPORT.md" },
+    },
+    .{
+        .tag = .notion,
+        .names = &.{ "notion", "md-csv", "notion-export" },
+        .kind = .emit,
+        .family = "note-exports",
+        .format_id = notion.format_id,
+        .format_schema = notion.schema_version,
+        .flags = &.{
+            .{ .flag = "--export", .required = true, .input = .dir },
+            out_required,
+        },
+        .writes = &.{ "content/**", "media/**", "media_manifest.json", "report.json", "REPORT.md" },
+    },
+    .{
+        .tag = .filed,
+        .names = &.{ "filed", "filed-fyi" },
+        .kind = .emit,
+        .family = "static-site-generators",
+        .format_id = filed.format_id,
+        .format_schema = filed.schema_version,
+        .flags = &.{
+            .{ .flag = "--filed-root", .required = true, .input = .dir },
+            out_required,
+        },
+        .writes = &.{ "content/changelog/**", "content/releases/**", "provenance_manifest.json", "report.json", "REPORT.md" },
+    },
+    .{
+        .tag = .filed_scan,
+        .names = &.{"filed-scan"},
+        .kind = .inventory,
+        .family = "static-site-generators",
+        .format_id = "boris-filed-native-scan",
+        .format_schema = 1,
+        .flags = &.{ root_required, out_required },
+        .writes = &.{ "migration-manifest.json", "source-disposition.jsonl", "frontmatter-ledger.jsonl", "identity-candidates.jsonl", "identity-collisions.jsonl", "parent-candidates.jsonl", "relation-candidates.jsonl", "link-ledger.jsonl", "component-ledger.jsonl", "asset-ledger.jsonl", "malformed-records.jsonl", "REPORT.md" },
+    },
+    .{
+        .tag = .starlight,
+        .names = &.{ "starlight", "sl", "evcc" },
+        .kind = .emit,
+        .family = "static-site-generators",
+        .format_id = starlight.format_id,
+        .format_schema = starlight.schema_version,
+        .flags = &.{
+            root_required,
+            .{ .flag = "--locale", .required = false },
+            .{ .flag = "--max-pages", .required = false, .value = .integer },
+            .{ .flag = "--boris", .required = false, .input = .file },
+            out_required,
+        },
+        .writes = &.{ "content/**", "route_map.json", "selection_manifest.json", "unsupported_manifest.json", "assets_manifest.json", "nav_flatten.json", "provenance_manifest.json", "link_review.json", "heading_fragments.json", "boundary_manifest.json", "compile_report.json", "report.json", "REPORT.md" },
+    },
+    .{
+        .tag = .asset_filename,
+        .names = &.{ "asset-filename", "assets", "asset-compat", "filename-compat" },
+        .kind = .utility,
+        .family = "utilities",
+        .format_id = asset_filename.format_id,
+        .format_schema = asset_filename.schema_version,
+        .flags = &.{ root_required, out_required },
+        .writes = &.{ "content/**", "asset_filename_manifest.json", "rewrite_manifest.json", "report.json", "REPORT.md" },
+    },
+    .{
+        .tag = .theme_archaeology,
+        .names = &.{ "theme-archaeology", "theme", "theme-arch", "theme-inventory" },
+        .kind = .inventory,
+        .family = "static-site-generators",
+        .format_id = theme_archaeology.format_id,
+        .format_schema = theme_archaeology.schema_version,
+        .flags = &.{ root_required, out_required },
+        .writes = &.{ "adaptation_ledger.json", "report.json", "REPORT.md", "BOUNDARY.md" },
+    },
+    .{
+        .tag = .theme_materialize,
+        .names = &.{ "theme-materialize", "theme-materialise", "materialize" },
+        .kind = .emit,
+        .family = "static-site-generators",
+        .format_id = theme_materialize.format_id,
+        .format_schema = theme_materialize.schema_version,
+        .flags = &.{
+            root_required,
+            .{ .flag = "--ledger", .required = true, .input = .file, .extension = ".json" },
+            out_required,
+        },
+        .writes = &.{ "theme/**", "materialize-manifest.json", "MATERIALIZE-REPORT.md", "PROVENANCE.md" },
+    },
+    .{
+        .tag = .link_audit,
+        .names = &.{ "link-audit", "links", "output-audit" },
+        .kind = .utility,
+        .family = "utilities",
+        .format_id = link_audit.format_id,
+        .format_schema = link_audit.schema_version,
+        .flags = &.{ root_required, out_required },
+        .writes = &.{ "link_audit.json", "REPORT.md" },
+    },
+    .{
+        .tag = .frontmatter_review,
+        .names = &.{ "frontmatter-review", "fm-review", "fmreview" },
+        .kind = .utility,
+        .family = "utilities",
+        .format_id = frontmatter_review.format_id,
+        .format_schema = frontmatter_review.schema_version,
+        .flags = &.{
+            .{ .flag = "--content", .required = true, .input = .dir },
+            out_required,
+        },
+        .writes = &.{ "frontmatter_review.json", "FRONTMATTER_REVIEW.md" },
+    },
+    .{
+        .tag = .hugo_inventory,
+        .names = &.{ "hugo-inventory", "hugo-inv" },
+        .kind = .inventory,
+        .family = "static-site-generators",
+        .format_id = hugo.format_id,
+        .format_schema = hugo.schema_version,
+        .flags = &.{ root_required, out_required },
+        .writes = &.{ "inventory.json", "INVENTORY.md" },
+    },
+    .{
+        .tag = .hugo,
+        .names = &.{ "hugo", "hugo-emit" },
+        .kind = .emit,
+        .family = "static-site-generators",
+        .inventory_mode = "hugo-inventory",
+        .format_id = hugo.format_id,
+        .format_schema = hugo_emit.schema_version,
+        .flags = &.{ root_required, out_required },
+        .writes = &.{ "content/**", "assets/**", "provenance/<entity-id>.json", "redirects.json", "report.json", "REPORT.md" },
+    },
+    .{
+        .tag = .jekyll_inventory,
+        .names = &.{ "jekyll-inventory", "jekyll-inv", "jekyll-archaeology" },
+        .kind = .inventory,
+        .family = "static-site-generators",
+        .format_id = jekyll.format_id,
+        .format_schema = jekyll.schema_version,
+        .flags = &.{ root_required, out_required },
+        .writes = &.{ "inventory.json", "INVENTORY.md" },
+    },
+    .{
+        .tag = .jekyll,
+        .names = &.{ "jekyll", "jekyll-emit" },
+        .kind = .emit,
+        .family = "static-site-generators",
+        .inventory_mode = "jekyll-inventory",
+        .format_id = jekyll.format_id,
+        .format_schema = jekyll_emit.schema_version,
+        .flags = &.{ root_required, out_required },
+        .writes = &.{ "content/**", "provenance/<entity-id>.json", "report.json", "REPORT.md" },
+    },
+    .{
+        .tag = .ghost_inventory,
+        .names = &.{ "ghost-inventory", "ghost-inv" },
+        .kind = .inventory,
+        .family = "publishing-platforms",
+        .format_id = ghost.format_id,
+        .format_schema = ghost.schema_version,
+        .flags = &.{ root_required, out_required },
+        .writes = &.{ "inventory.json", "INVENTORY.md" },
+    },
+    .{
+        .tag = .ghost,
+        .names = &.{"ghost"},
+        .kind = .emit,
+        .family = "publishing-platforms",
+        .inventory_mode = "ghost-inventory",
+        .format_id = ghost.format_id,
+        .format_schema = ghost.schema_version,
+        .flags = &.{ root_required, out_required },
+        .writes = &.{ "content/**", "provenance_manifest.json", "report.json", "REPORT.md" },
+    },
+    .{
+        .tag = .mkdocs_inventory,
+        .names = &.{ "mkdocs-inventory", "mkdocs-inv" },
+        .kind = .inventory,
+        .family = "static-site-generators",
+        .format_id = mkdocs.format_id,
+        .format_schema = mkdocs.schema_version,
+        .flags = &.{ root_required, out_required },
+        .writes = &.{ "inventory.json", "INVENTORY.md" },
+    },
+    .{
+        .tag = .mkdocs,
+        .names = &.{ "mkdocs", "mkdocs-emit" },
+        .kind = .emit,
+        .family = "static-site-generators",
+        .inventory_mode = "mkdocs-inventory",
+        .format_id = mkdocs.format_id,
+        .format_schema = mkdocs.schema_version,
+        .flags = &.{ root_required, out_required },
+        .writes = &.{ "content/**", "inventory.json", "INVENTORY.md", "report.json", "REPORT.md", "provenance_manifest.json" },
+    },
+    .{
+        .tag = .mastodon_inventory,
+        .names = &.{ "mastodon-inventory", "mastodon-inv", "masto-inventory" },
+        .kind = .inventory,
+        .family = "social-archives",
+        .format_id = mastodon.format_id,
+        .format_schema = mastodon.schema_version,
+        .flags = &.{ root_required, out_required },
+        .writes = &.{ "inventory.json", "INVENTORY.md" },
+    },
+    .{
+        .tag = .mastodon,
+        .names = &.{ "mastodon", "masto", "mastodon-emit" },
+        .kind = .emit,
+        .family = "social-archives",
+        .inventory_mode = "mastodon-inventory",
+        .format_id = mastodon.format_id,
+        .format_schema = mastodon.schema_version,
+        .flags = &.{ root_required, out_required },
+        .writes = &.{ "content/mastodon/**", "inventory.json", "INVENTORY.md", "report.json", "REPORT.md", "provenance_manifest.json" },
+    },
+    .{
+        .tag = .atproto,
+        .names = &.{ "atproto", "atproto-emit" },
+        .kind = .emit,
+        .family = "social-archives",
+        .inventory_mode = "atproto-inventory",
+        .format_id = atproto.format_id,
+        .format_schema = 1,
+        .flags = &.{ root_required, out_required },
+        .writes = &.{ "content/**", "report.json", "REPORT.md", "provenance.json" },
+    },
+    .{
+        .tag = .atproto_inventory,
+        .names = &.{ "atproto-inventory", "atproto-inv" },
+        .kind = .inventory,
+        .family = "social-archives",
+        .format_id = atproto.format_id,
+        .format_schema = 1,
+        .flags = &.{ root_required, out_required },
+        .writes = &.{ "inventory.json", "INVENTORY.md" },
+    },
+    .{
+        .tag = .enex_inventory,
+        .names = &.{ "enex-inventory", "enex-inv" },
+        .kind = .inventory,
+        .family = "note-exports",
+        .format_id = enex.format_id,
+        .format_schema = enex.schema_version,
+        .flags = &.{ root_required, out_required },
+        .writes = &.{ "inventory.json", "INVENTORY.md" },
+    },
+    .{
+        .tag = .enex,
+        .names = &.{ "enex", "enex-emit" },
+        .kind = .emit,
+        .family = "note-exports",
+        .inventory_mode = "enex-inventory",
+        .format_id = enex.format_id,
+        .format_schema = enex.schema_version,
+        .flags = &.{ root_required, out_required },
+        .writes = &.{ "content/**", "inventory.json", "INVENTORY.md", "report.json", "REPORT.md", "provenance_manifest.json" },
+    },
+    .{
+        .tag = .substack_inventory,
+        .names = &.{ "substack-inventory", "substack-inv" },
+        .kind = .inventory,
+        .family = "publishing-platforms",
+        .format_id = substack.format_id,
+        .format_schema = substack.schema_version,
+        .flags = &.{ root_required, out_required },
+        .writes = &.{ "inventory.json", "INVENTORY.md" },
+    },
+    .{
+        .tag = .substack,
+        .names = &.{ "substack", "substack-emit" },
+        .kind = .emit,
+        .family = "publishing-platforms",
+        .inventory_mode = "substack-inventory",
+        .format_id = substack.format_id,
+        .format_schema = substack.schema_version,
+        .flags = &.{ root_required, out_required },
+        .writes = &.{ "content/**", "inventory.json", "INVENTORY.md", "report.json", "REPORT.md", "provenance_manifest.json" },
+    },
 };
+
+pub fn entryForMode(mode: Mode) *const Entry {
+    for (&table) |*entry| {
+        if (entry.tag == mode) return entry;
+    }
+    unreachable;
+}
+
+fn appendJsonString(a: std.mem.Allocator, out: *std.ArrayList(u8), value: []const u8) !void {
+    const encoded = try std.json.Stringify.valueAlloc(a, value, .{});
+    defer a.free(encoded);
+    try out.appendSlice(a, encoded);
+}
+
+fn appendJsonStringList(a: std.mem.Allocator, out: *std.ArrayList(u8), values: []const []const u8) !void {
+    try out.append(a, '[');
+    for (values, 0..) |value, index| {
+        if (index != 0) try out.appendSlice(a, ", ");
+        try appendJsonString(a, out, value);
+    }
+    try out.append(a, ']');
+}
+
+pub fn appendModeCatalogJson(a: std.mem.Allocator, out: *std.ArrayList(u8), tool: []const u8) !void {
+    try out.appendSlice(a, "{\n  \"tool\": ");
+    try appendJsonString(a, out, tool);
+    try out.appendSlice(a, ",\n  \"schema_version\": 1,\n  \"modes\": [\n");
+    for (table, 0..) |entry, mode_index| {
+        try out.appendSlice(a, "    {\n      \"name\": ");
+        try appendJsonString(a, out, entry.names[0]);
+        try out.appendSlice(a, ",\n      \"aliases\": ");
+        try appendJsonStringList(a, out, entry.names[1..]);
+        try out.appendSlice(a, ",\n      \"kind\": ");
+        try appendJsonString(a, out, @tagName(entry.kind));
+        try out.appendSlice(a, ",\n      \"family\": ");
+        try appendJsonString(a, out, entry.family);
+        if (entry.inventory_mode) |inventory_mode| {
+            try out.appendSlice(a, ",\n      \"inventory_mode\": ");
+            try appendJsonString(a, out, inventory_mode);
+        }
+        try out.appendSlice(a, ",\n      \"format_id\": ");
+        try appendJsonString(a, out, entry.format_id);
+        try out.appendSlice(a, ",\n      \"format_schema\": ");
+        try out.print(a, "{d}", .{entry.format_schema});
+        try out.appendSlice(a, ",\n      \"flags\": [\n");
+        for (entry.flags, 0..) |flag, flag_index| {
+            try out.appendSlice(a, "        {\"flag\": ");
+            try appendJsonString(a, out, flag.flag);
+            try out.appendSlice(a, ", \"required\": ");
+            try out.appendSlice(a, if (flag.required) "true" else "false");
+            try out.appendSlice(a, ", \"value\": ");
+            try appendJsonString(a, out, @tagName(flag.value));
+            if (flag.input) |input| {
+                try out.appendSlice(a, ", \"input\": ");
+                try appendJsonString(a, out, @tagName(input));
+            }
+            if (flag.output) |output| {
+                try out.appendSlice(a, ", \"output\": ");
+                try appendJsonString(a, out, @tagName(output));
+            }
+            if (flag.extension) |extension| {
+                try out.appendSlice(a, ", \"extension\": ");
+                try appendJsonString(a, out, extension);
+            }
+            try out.append(a, '}');
+            if (flag_index + 1 != entry.flags.len) try out.append(a, ',');
+            try out.append(a, '\n');
+        }
+        try out.appendSlice(a, "      ],\n      \"writes\": ");
+        try appendJsonStringList(a, out, entry.writes);
+        try out.appendSlice(a, "\n    }");
+        if (mode_index + 1 != table.len) try out.append(a, ',');
+        try out.append(a, '\n');
+    }
+    try out.appendSlice(a, "  ]\n}\n");
+}
 
 const mode_list = blk: {
     var s: []const u8 = table[0].names[0] ++ " (default)";
@@ -289,6 +759,47 @@ test "build.zig.zon: .paths covers every root .zig file" {
     try std.testing.expectEqual(@as(usize, 0), missing_count);
 }
 
+pub const FailureDiagnostic = struct {
+    code: []const u8,
+    message: []const u8,
+};
+
+var last_failure_code: ?[]const u8 = null;
+var last_failure_message_len: usize = 0;
+var last_failure_message_buffer: [2048]u8 = undefined;
+
+pub fn clearFailureDiagnostic() void {
+    last_failure_code = null;
+    last_failure_message_len = 0;
+}
+
+pub fn lastFailureDiagnostic() ?FailureDiagnostic {
+    const code = last_failure_code orelse return null;
+    return .{
+        .code = code,
+        .message = last_failure_message_buffer[0..last_failure_message_len],
+    };
+}
+
+fn isPublicationRefusal(err: anyerror) bool {
+    return switch (err) {
+        error.InputOutputOverlap, error.InputSymlink, error.OutputSymlink, error.OutputNotOwned => true,
+        else => false,
+    };
+}
+
+fn reportFailure(opts: Options, code: []const u8, comptime format: []const u8, args: anytype) void {
+    last_failure_code = code;
+    if (std.fmt.bufPrint(&last_failure_message_buffer, format, args)) |message| {
+        last_failure_message_len = message.len;
+    } else |_| {
+        const truncated = "diagnostic message exceeded the fixed CLI buffer";
+        @memcpy(last_failure_message_buffer[0..truncated.len], truncated);
+        last_failure_message_len = truncated.len;
+    }
+    if (!opts.progress_json) std.log.err(format, args);
+}
+
 pub fn missingAstroImportPlanFlag(opts: Options) ?[]const u8 {
     if (!opts.root_explicit) return "--root";
     if (opts.content_root == null) return "--content-root";
@@ -308,7 +819,7 @@ pub fn missingAstroImportApplyFlag(opts: Options) ?[]const u8 {
 
 fn run_astro(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
     if (std.mem.eql(u8, opts.root_dir, opts.out_dir)) {
-        std.log.err("--out must differ from --root (refusing to write reports into the scan tree)", .{});
+        reportFailure(opts, "InputOutputOverlap", "--out must differ from --root (refusing to write reports into the scan tree)", .{});
         return ExitCode.usage.int();
     }
     archaeology.run(io, gpa, .{
@@ -316,23 +827,23 @@ fn run_astro(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .out_dir = opts.out_dir,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab (astro) failed: {s}", .{@errorName(err)});
-        return ExitCode.io_error.int();
+        reportFailure(opts, @errorName(err), "migration-lab (astro) failed: {s}", .{@errorName(err)});
+        return if (isPublicationRefusal(err)) ExitCode.usage.int() else ExitCode.io_error.int();
     };
     return ExitCode.success.int();
 }
 
 fn run_astro_import_plan(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
     if (missingAstroImportPlanFlag(opts)) |flag| {
-        std.log.err("astro-import-plan requires explicit {s}", .{flag});
+        reportFailure(opts, "MissingRequiredFlag", "astro-import-plan requires explicit {s}", .{flag});
         return ExitCode.usage.int();
     }
     const content_root = opts.content_root orelse {
-        std.log.err("astro-import-plan requires --content-root=RELATIVE_DIR", .{});
+        reportFailure(opts, "MissingRequiredFlag", "astro-import-plan requires --content-root=RELATIVE_DIR", .{});
         return ExitCode.usage.int();
     };
     const project_id = opts.project_id orelse {
-        std.log.err("astro-import-plan requires --project-id=ID", .{});
+        reportFailure(opts, "MissingRequiredFlag", "astro-import-plan requires --project-id=ID", .{});
         return ExitCode.usage.int();
     };
     astro_import_plan.run(io, gpa, .{
@@ -343,15 +854,15 @@ fn run_astro_import_plan(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .previous_manifest = opts.previous_manifest,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab (astro-import-plan) failed: {s}", .{@errorName(err)});
-        return if (err == error.InvalidImportPlanInput or err == error.InvalidPreviousManifest) ExitCode.usage.int() else ExitCode.io_error.int();
+        reportFailure(opts, @errorName(err), "migration-lab (astro-import-plan) failed: {s}", .{@errorName(err)});
+        return if (err == error.InvalidImportPlanInput or err == error.InvalidPreviousManifest or isPublicationRefusal(err)) ExitCode.usage.int() else ExitCode.io_error.int();
     };
     return ExitCode.success.int();
 }
 
 fn run_astro_import_apply(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
     if (missingAstroImportApplyFlag(opts)) |flag| {
-        std.log.err("astro-import-apply requires explicit {s}", .{flag});
+        reportFailure(opts, "MissingRequiredFlag", "astro-import-apply requires explicit {s}", .{flag});
         return ExitCode.usage.int();
     }
     astro_import_apply.run(io, gpa, .{
@@ -362,25 +873,25 @@ fn run_astro_import_apply(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .destination = opts.destination.?,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab (astro-import-apply) failed: {s}", .{@errorName(err)});
-        return if (err == error.InvalidApplyInput or err == error.InvalidPlan or err == error.DestinationExists or err == error.UnsupportedPlanAction) ExitCode.usage.int() else ExitCode.io_error.int();
+        reportFailure(opts, @errorName(err), "migration-lab (astro-import-apply) failed: {s}", .{@errorName(err)});
+        return if (err == error.InvalidApplyInput or err == error.InvalidPlan or err == error.DestinationExists or err == error.UnsupportedPlanAction or isPublicationRefusal(err)) ExitCode.usage.int() else ExitCode.io_error.int();
     };
     return ExitCode.success.int();
 }
 
 fn run_wordpress(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
     const wxr = opts.wxr_path orelse {
-        std.log.err("wordpress mode requires --wxr=FILE", .{});
-        printUsage();
+        reportFailure(opts, "MissingRequiredFlag", "wordpress mode requires --wxr=FILE", .{});
+        if (!opts.progress_json) printUsage();
         return ExitCode.usage.int();
     };
     if (std.mem.eql(u8, wxr, opts.out_dir)) {
-        std.log.err("--out must differ from --wxr", .{});
+        reportFailure(opts, "InputOutputOverlap", "--out must differ from --wxr", .{});
         return ExitCode.usage.int();
     }
     if (opts.media_dir) |md| {
         if (std.mem.eql(u8, md, opts.out_dir)) {
-            std.log.err("--out must differ from --media", .{});
+            reportFailure(opts, "InputOutputOverlap", "--out must differ from --media", .{});
             return ExitCode.usage.int();
         }
     }
@@ -390,20 +901,20 @@ fn run_wordpress(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .out_dir = opts.out_dir,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab (wordpress) failed: {s}", .{@errorName(err)});
-        return ExitCode.io_error.int();
+        reportFailure(opts, @errorName(err), "migration-lab (wordpress) failed: {s}", .{@errorName(err)});
+        return if (isPublicationRefusal(err)) ExitCode.usage.int() else ExitCode.io_error.int();
     };
     return ExitCode.success.int();
 }
 
 fn run_instagram(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
     const dump = opts.dump_dir orelse {
-        std.log.err("instagram mode requires --dump=DIR", .{});
-        printUsage();
+        reportFailure(opts, "MissingRequiredFlag", "instagram mode requires --dump=DIR", .{});
+        if (!opts.progress_json) printUsage();
         return ExitCode.usage.int();
     };
     if (std.mem.eql(u8, dump, opts.out_dir)) {
-        std.log.err("--out must differ from --dump", .{});
+        reportFailure(opts, "InputOutputOverlap", "--out must differ from --dump", .{});
         return ExitCode.usage.int();
     }
     instagram.run(io, gpa, .{
@@ -411,20 +922,20 @@ fn run_instagram(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .out_dir = opts.out_dir,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab (instagram) failed: {s}", .{@errorName(err)});
-        return ExitCode.io_error.int();
+        reportFailure(opts, @errorName(err), "migration-lab (instagram) failed: {s}", .{@errorName(err)});
+        return if (isPublicationRefusal(err)) ExitCode.usage.int() else ExitCode.io_error.int();
     };
     return ExitCode.success.int();
 }
 
 fn run_obsidian(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
     const vault = opts.vault_dir orelse {
-        std.log.err("obsidian mode requires --vault=DIR", .{});
-        printUsage();
+        reportFailure(opts, "MissingRequiredFlag", "obsidian mode requires --vault=DIR", .{});
+        if (!opts.progress_json) printUsage();
         return ExitCode.usage.int();
     };
     if (std.mem.eql(u8, vault, opts.out_dir)) {
-        std.log.err("--out must differ from --vault", .{});
+        reportFailure(opts, "InputOutputOverlap", "--out must differ from --vault", .{});
         return ExitCode.usage.int();
     }
     obsidian.run(io, gpa, .{
@@ -432,8 +943,8 @@ fn run_obsidian(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .out_dir = opts.out_dir,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab (obsidian) failed: {s}", .{@errorName(err)});
-        return ExitCode.io_error.int();
+        reportFailure(opts, @errorName(err), "migration-lab (obsidian) failed: {s}", .{@errorName(err)});
+        return if (isPublicationRefusal(err)) ExitCode.usage.int() else ExitCode.io_error.int();
     };
     return ExitCode.success.int();
 }
@@ -444,12 +955,12 @@ fn run_tinderbox_inventory(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
 
 fn run_tinderbox(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
     const tbx = opts.tbx_path orelse {
-        std.log.err("tinderbox modes require --tbx=FILE", .{});
-        printUsage();
+        reportFailure(opts, "MissingRequiredFlag", "tinderbox modes require --tbx=FILE", .{});
+        if (!opts.progress_json) printUsage();
         return ExitCode.usage.int();
     };
     if (std.mem.eql(u8, tbx, opts.out_dir)) {
-        std.log.err("--out must differ from --tbx", .{});
+        reportFailure(opts, "InputOutputOverlap", "--out must differ from --tbx", .{});
         return ExitCode.usage.int();
     }
     tinderbox.run(io, gpa, .{
@@ -461,20 +972,20 @@ fn run_tinderbox(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .relation_kinds_csv = opts.relation_kinds,
         .relation_map_csv = opts.relation_map,
     }) catch |err| {
-        std.log.err("migration-lab (tinderbox) failed: {s}", .{@errorName(err)});
-        return ExitCode.io_error.int();
+        reportFailure(opts, @errorName(err), "migration-lab (tinderbox) failed: {s}", .{@errorName(err)});
+        return if (isPublicationRefusal(err)) ExitCode.usage.int() else ExitCode.io_error.int();
     };
     return ExitCode.success.int();
 }
 
 fn run_notion(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
     const export_dir = opts.export_dir orelse {
-        std.log.err("notion mode requires --export=DIR", .{});
-        printUsage();
+        reportFailure(opts, "MissingRequiredFlag", "notion mode requires --export=DIR", .{});
+        if (!opts.progress_json) printUsage();
         return ExitCode.usage.int();
     };
     if (std.mem.eql(u8, export_dir, opts.out_dir)) {
-        std.log.err("--out must differ from --export", .{});
+        reportFailure(opts, "InputOutputOverlap", "--out must differ from --export", .{});
         return ExitCode.usage.int();
     }
     notion.run(io, gpa, .{
@@ -482,44 +993,44 @@ fn run_notion(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .out_dir = opts.out_dir,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab (notion) failed: {s}", .{@errorName(err)});
-        return ExitCode.io_error.int();
+        reportFailure(opts, @errorName(err), "migration-lab (notion) failed: {s}", .{@errorName(err)});
+        return if (isPublicationRefusal(err)) ExitCode.usage.int() else ExitCode.io_error.int();
     };
     return ExitCode.success.int();
 }
 
 fn run_filed(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
     const root = opts.filed_root_dir orelse {
-        std.log.err("filed mode requires --filed-root=DIR", .{});
-        printUsage();
+        reportFailure(opts, "MissingRequiredFlag", "filed mode requires --filed-root=DIR", .{});
+        if (!opts.progress_json) printUsage();
         return ExitCode.usage.int();
     };
     if (std.mem.eql(u8, root, opts.out_dir)) {
-        std.log.err("--out must differ from --filed-root", .{});
+        reportFailure(opts, "InputOutputOverlap", "--out must differ from --filed-root", .{});
         return ExitCode.usage.int();
     }
     filed.run(io, gpa, .{ .source_root_dir = root, .out_dir = opts.out_dir, .quiet = opts.quiet }) catch |err| {
-        std.log.err("migration-lab (filed) failed: {s}", .{@errorName(err)});
-        return ExitCode.io_error.int();
+        reportFailure(opts, @errorName(err), "migration-lab (filed) failed: {s}", .{@errorName(err)});
+        return if (isPublicationRefusal(err)) ExitCode.usage.int() else ExitCode.io_error.int();
     };
     return ExitCode.success.int();
 }
 
 fn run_filed_scan(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
     if (std.mem.eql(u8, opts.root_dir, opts.out_dir)) {
-        std.log.err("--out must differ from --root", .{});
+        reportFailure(opts, "InputOutputOverlap", "--out must differ from --root", .{});
         return ExitCode.usage.int();
     }
     filed_scan.run(io, gpa, .{ .root_dir = opts.root_dir, .out_dir = opts.out_dir, .quiet = opts.quiet }) catch |err| {
-        std.log.err("migration-lab (filed-scan) failed: {s}", .{@errorName(err)});
-        return ExitCode.io_error.int();
+        reportFailure(opts, @errorName(err), "migration-lab (filed-scan) failed: {s}", .{@errorName(err)});
+        return if (isPublicationRefusal(err)) ExitCode.usage.int() else ExitCode.io_error.int();
     };
     return ExitCode.success.int();
 }
 
 fn run_starlight(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
     if (std.mem.eql(u8, opts.root_dir, opts.out_dir)) {
-        std.log.err("--out must differ from --root", .{});
+        reportFailure(opts, "InputOutputOverlap", "--out must differ from --root", .{});
         return ExitCode.usage.int();
     }
     starlight.run(io, gpa, .{
@@ -530,15 +1041,15 @@ fn run_starlight(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .quiet = opts.quiet,
         .boris_bin = opts.boris_bin,
     }) catch |err| {
-        std.log.err("migration-lab (starlight) failed: {s}", .{@errorName(err)});
-        return ExitCode.io_error.int();
+        reportFailure(opts, @errorName(err), "migration-lab (starlight) failed: {s}", .{@errorName(err)});
+        return if (isPublicationRefusal(err)) ExitCode.usage.int() else ExitCode.io_error.int();
     };
     return ExitCode.success.int();
 }
 
 fn run_asset_filename(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
     if (std.mem.eql(u8, opts.root_dir, opts.out_dir)) {
-        std.log.err("--out must differ from --root", .{});
+        reportFailure(opts, "InputOutputOverlap", "--out must differ from --root", .{});
         return ExitCode.usage.int();
     }
     asset_filename.run(io, gpa, .{
@@ -546,15 +1057,15 @@ fn run_asset_filename(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .out_dir = opts.out_dir,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab (asset-filename) failed: {s}", .{@errorName(err)});
-        return ExitCode.io_error.int();
+        reportFailure(opts, @errorName(err), "migration-lab (asset-filename) failed: {s}", .{@errorName(err)});
+        return if (isPublicationRefusal(err)) ExitCode.usage.int() else ExitCode.io_error.int();
     };
     return ExitCode.success.int();
 }
 
 fn run_theme_archaeology(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
     if (std.mem.eql(u8, opts.root_dir, opts.out_dir)) {
-        std.log.err("--out must differ from --root", .{});
+        reportFailure(opts, "InputOutputOverlap", "--out must differ from --root", .{});
         return ExitCode.usage.int();
     }
     theme_archaeology.run(io, gpa, .{
@@ -562,20 +1073,20 @@ fn run_theme_archaeology(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .out_dir = opts.out_dir,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab (theme-archaeology) failed: {s}", .{@errorName(err)});
-        return ExitCode.io_error.int();
+        reportFailure(opts, @errorName(err), "migration-lab (theme-archaeology) failed: {s}", .{@errorName(err)});
+        return if (isPublicationRefusal(err)) ExitCode.usage.int() else ExitCode.io_error.int();
     };
     return ExitCode.success.int();
 }
 
 fn run_theme_materialize(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
     const ledger = opts.ledger_path orelse {
-        std.log.err("theme-materialize mode requires --ledger=FILE", .{});
-        printUsage();
+        reportFailure(opts, "MissingRequiredFlag", "theme-materialize mode requires --ledger=FILE", .{});
+        if (!opts.progress_json) printUsage();
         return ExitCode.usage.int();
     };
     if (std.mem.eql(u8, opts.root_dir, opts.out_dir) or std.mem.eql(u8, ledger, opts.out_dir)) {
-        std.log.err("--out must differ from --root and --ledger", .{});
+        reportFailure(opts, "InputOutputOverlap", "--out must differ from --root and --ledger", .{});
         return ExitCode.usage.int();
     }
     theme_materialize.run(io, gpa, .{
@@ -584,15 +1095,15 @@ fn run_theme_materialize(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .out_dir = opts.out_dir,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab (theme-materialize) failed: {s}", .{@errorName(err)});
-        return ExitCode.io_error.int();
+        reportFailure(opts, @errorName(err), "migration-lab (theme-materialize) failed: {s}", .{@errorName(err)});
+        return if (isPublicationRefusal(err)) ExitCode.usage.int() else ExitCode.io_error.int();
     };
     return ExitCode.success.int();
 }
 
 fn run_wordpress_theme(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
     if (std.mem.eql(u8, opts.root_dir, opts.out_dir)) {
-        std.log.err("--out must differ from --root", .{});
+        reportFailure(opts, "InputOutputOverlap", "--out must differ from --root", .{});
         return ExitCode.usage.int();
     }
     wordpress_theme.run(io, gpa, .{
@@ -600,15 +1111,15 @@ fn run_wordpress_theme(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .out_dir = opts.out_dir,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab (wordpress-theme) failed: {s}", .{@errorName(err)});
-        return ExitCode.io_error.int();
+        reportFailure(opts, @errorName(err), "migration-lab (wordpress-theme) failed: {s}", .{@errorName(err)});
+        return if (isPublicationRefusal(err)) ExitCode.usage.int() else ExitCode.io_error.int();
     };
     return ExitCode.success.int();
 }
 
 fn run_link_audit(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
     if (std.mem.eql(u8, opts.root_dir, opts.out_dir)) {
-        std.log.err("--out must differ from --root", .{});
+        reportFailure(opts, "InputOutputOverlap", "--out must differ from --root", .{});
         return ExitCode.usage.int();
     }
     link_audit.run(io, gpa, .{
@@ -616,20 +1127,20 @@ fn run_link_audit(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .out_dir = opts.out_dir,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab (link-audit) failed: {s}", .{@errorName(err)});
-        return ExitCode.io_error.int();
+        reportFailure(opts, @errorName(err), "migration-lab (link-audit) failed: {s}", .{@errorName(err)});
+        return if (isPublicationRefusal(err)) ExitCode.usage.int() else ExitCode.io_error.int();
     };
     return ExitCode.success.int();
 }
 
 fn run_frontmatter_review(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
     const content = opts.content_dir orelse {
-        std.log.err("frontmatter-review mode requires --content=DIR", .{});
-        printUsage();
+        reportFailure(opts, "MissingRequiredFlag", "frontmatter-review mode requires --content=DIR", .{});
+        if (!opts.progress_json) printUsage();
         return ExitCode.usage.int();
     };
     if (std.mem.eql(u8, content, opts.out_dir)) {
-        std.log.err("--out must differ from --content", .{});
+        reportFailure(opts, "InputOutputOverlap", "--out must differ from --content", .{});
         return ExitCode.usage.int();
     }
     frontmatter_review.run(io, gpa, .{
@@ -637,8 +1148,8 @@ fn run_frontmatter_review(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .out_dir = opts.out_dir,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab (frontmatter-review) failed: {s}", .{@errorName(err)});
-        return ExitCode.io_error.int();
+        reportFailure(opts, @errorName(err), "migration-lab (frontmatter-review) failed: {s}", .{@errorName(err)});
+        return if (isPublicationRefusal(err)) ExitCode.usage.int() else ExitCode.io_error.int();
     };
     return ExitCode.success.int();
 }
@@ -649,9 +1160,9 @@ fn run_hugo_inventory(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .out_dir = opts.out_dir,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab (hugo-inventory) failed: {s}", .{@errorName(err)});
+        reportFailure(opts, @errorName(err), "migration-lab (hugo-inventory) failed: {s}", .{@errorName(err)});
         return switch (err) {
-            error.InvalidHugoRoot, error.InputOutputOverlap, error.InputSymlink => ExitCode.usage.int(),
+            error.InvalidHugoRoot, error.InputOutputOverlap, error.InputSymlink, error.OutputSymlink, error.OutputNotOwned => ExitCode.usage.int(),
             else => ExitCode.io_error.int(),
         };
     };
@@ -664,7 +1175,7 @@ fn run_hugo(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .out_dir = opts.out_dir,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab (hugo) failed: {s}", .{@errorName(err)});
+        reportFailure(opts, @errorName(err), "migration-lab (hugo) failed: {s}", .{@errorName(err)});
         return switch (err) {
             error.InvalidHugoRoot, error.InputOutputOverlap, error.InputSymlink, error.OutputSymlink, error.OutputNotOwned => ExitCode.usage.int(),
             else => ExitCode.io_error.int(),
@@ -679,12 +1190,13 @@ fn run_mkdocs_inventory(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .out_dir = opts.out_dir,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab (mkdocs-inventory) failed: {s}", .{@errorName(err)});
+        reportFailure(opts, @errorName(err), "migration-lab (mkdocs-inventory) failed: {s}", .{@errorName(err)});
         return switch (err) {
             error.InvalidMkdocsInput,
             error.InputOutputOverlap,
             error.InputSymlink,
             error.OutputSymlink,
+            error.OutputNotOwned,
             => ExitCode.usage.int(),
             else => ExitCode.io_error.int(),
         };
@@ -698,12 +1210,13 @@ fn run_mkdocs(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .out_dir = opts.out_dir,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab (mkdocs) failed: {s}", .{@errorName(err)});
+        reportFailure(opts, @errorName(err), "migration-lab (mkdocs) failed: {s}", .{@errorName(err)});
         return switch (err) {
             error.InvalidMkdocsInput,
             error.InputOutputOverlap,
             error.InputSymlink,
             error.OutputSymlink,
+            error.OutputNotOwned,
             => ExitCode.usage.int(),
             else => ExitCode.io_error.int(),
         };
@@ -717,12 +1230,13 @@ fn run_atproto(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .out_dir = opts.out_dir,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab (atproto) failed: {s}", .{@errorName(err)});
+        reportFailure(opts, @errorName(err), "migration-lab (atproto) failed: {s}", .{@errorName(err)});
         return switch (err) {
             error.InvalidAtprotoInput,
             error.InputOutputOverlap,
             error.InputSymlink,
             error.OutputSymlink,
+            error.OutputNotOwned,
             => ExitCode.usage.int(),
             else => ExitCode.io_error.int(),
         };
@@ -736,12 +1250,13 @@ fn run_atproto_inventory(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .out_dir = opts.out_dir,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab (atproto-inventory) failed: {s}", .{@errorName(err)});
+        reportFailure(opts, @errorName(err), "migration-lab (atproto-inventory) failed: {s}", .{@errorName(err)});
         return switch (err) {
             error.InvalidAtprotoInput,
             error.InputOutputOverlap,
             error.InputSymlink,
             error.OutputSymlink,
+            error.OutputNotOwned,
             => ExitCode.usage.int(),
             else => ExitCode.io_error.int(),
         };
@@ -755,7 +1270,7 @@ fn run_enex_inventory(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .out_dir = opts.out_dir,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab (enex-inventory) failed: {s}", .{@errorName(err)});
+        reportFailure(opts, @errorName(err), "migration-lab (enex-inventory) failed: {s}", .{@errorName(err)});
         return switch (err) {
             error.InvalidEnexInput,
             error.InvalidBase64,
@@ -777,7 +1292,7 @@ fn run_enex(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .out_dir = opts.out_dir,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab (enex) failed: {s}", .{@errorName(err)});
+        reportFailure(opts, @errorName(err), "migration-lab (enex) failed: {s}", .{@errorName(err)});
         return switch (err) {
             error.InvalidEnexInput,
             error.InvalidBase64,
@@ -795,7 +1310,7 @@ fn run_enex(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
 
 fn run_jekyll_inventory(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
     if (std.mem.eql(u8, opts.root_dir, opts.out_dir)) {
-        std.log.err("--out must differ from --root", .{});
+        reportFailure(opts, "InputOutputOverlap", "--out must differ from --root", .{});
         return ExitCode.usage.int();
     }
     jekyll.run(io, gpa, .{
@@ -803,8 +1318,8 @@ fn run_jekyll_inventory(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .out_dir = opts.out_dir,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab (jekyll-inventory) failed: {s}", .{@errorName(err)});
-        return if (err == error.InvalidJekyllInput or err == error.InputOutputOverlap) ExitCode.usage.int() else ExitCode.io_error.int();
+        reportFailure(opts, @errorName(err), "migration-lab (jekyll-inventory) failed: {s}", .{@errorName(err)});
+        return if (err == error.InvalidJekyllInput or isPublicationRefusal(err)) ExitCode.usage.int() else ExitCode.io_error.int();
     };
     return ExitCode.success.int();
 }
@@ -815,9 +1330,9 @@ fn run_jekyll(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .out_dir = opts.out_dir,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab (jekyll) failed: {s}", .{@errorName(err)});
+        reportFailure(opts, @errorName(err), "migration-lab (jekyll) failed: {s}", .{@errorName(err)});
         return switch (err) {
-            error.InvalidJekyllInput, error.InputOutputOverlap, error.InputSymlink, error.OutputSymlink => ExitCode.usage.int(),
+            error.InvalidJekyllInput, error.InputOutputOverlap, error.InputSymlink, error.OutputSymlink, error.OutputNotOwned => ExitCode.usage.int(),
             else => ExitCode.io_error.int(),
         };
     };
@@ -830,9 +1345,9 @@ fn run_ghost(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .out_dir = opts.out_dir,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab (ghost) failed: {s}", .{@errorName(err)});
+        reportFailure(opts, @errorName(err), "migration-lab (ghost) failed: {s}", .{@errorName(err)});
         return switch (err) {
-            error.InvalidGhostInput, error.InputOutputOverlap, error.InputSymlink, error.OutputSymlink => ExitCode.usage.int(),
+            error.InvalidGhostInput, error.InputOutputOverlap, error.InputSymlink, error.OutputSymlink, error.OutputNotOwned => ExitCode.usage.int(),
             else => ExitCode.io_error.int(),
         };
     };
@@ -845,9 +1360,9 @@ fn run_ghost_inventory(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .out_dir = opts.out_dir,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab (ghost-inventory) failed: {s}", .{@errorName(err)});
+        reportFailure(opts, @errorName(err), "migration-lab (ghost-inventory) failed: {s}", .{@errorName(err)});
         return switch (err) {
-            error.InvalidGhostInput, error.InputOutputOverlap, error.InputSymlink, error.OutputSymlink => ExitCode.usage.int(),
+            error.InvalidGhostInput, error.InputOutputOverlap, error.InputSymlink, error.OutputSymlink, error.OutputNotOwned => ExitCode.usage.int(),
             else => ExitCode.io_error.int(),
         };
     };
@@ -869,12 +1384,13 @@ fn runMastodon(io: Io, gpa: std.mem.Allocator, opts: Options, emit: bool) u8 {
         .emit = emit,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab ({s}) failed: {s}", .{ if (emit) "mastodon" else "mastodon-inventory", @errorName(err) });
+        reportFailure(opts, @errorName(err), "migration-lab ({s}) failed: {s}", .{ if (emit) "mastodon" else "mastodon-inventory", @errorName(err) });
         return switch (err) {
             error.InvalidMastodonInput,
             error.InputOutputOverlap,
             error.InputSymlink,
             error.OutputSymlink,
+            error.OutputNotOwned,
             => ExitCode.usage.int(),
             else => ExitCode.io_error.int(),
         };
@@ -888,7 +1404,7 @@ fn run_substack_inventory(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .out_dir = opts.out_dir,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab (substack-inventory) failed: {s}", .{@errorName(err)});
+        reportFailure(opts, @errorName(err), "migration-lab (substack-inventory) failed: {s}", .{@errorName(err)});
         return switch (err) {
             error.InvalidSubstackInput,
             error.InputOutputOverlap,
@@ -908,7 +1424,7 @@ fn run_substack(io: Io, gpa: std.mem.Allocator, opts: Options) u8 {
         .out_dir = opts.out_dir,
         .quiet = opts.quiet,
     }) catch |err| {
-        std.log.err("migration-lab (substack) failed: {s}", .{@errorName(err)});
+        reportFailure(opts, @errorName(err), "migration-lab (substack) failed: {s}", .{@errorName(err)});
         return switch (err) {
             error.InvalidSubstackInput,
             error.InputOutputOverlap,
@@ -937,6 +1453,8 @@ const usage_text =
     \\  -h, --help         Show this help and exit
     \\  -V, --version      Print the tool id and exit
     \\  -q, --quiet        Suppress progress lines
+    \\  --list-modes --json  Print the machine-readable mode catalog and exit
+    \\  --progress-json    Emit NDJSON progress records on stderr
     \\  --mode=MODE        
 ++ mode_list ++ "\n" ++
     \\  --out=DIR          Output directory (default: migration-report)
@@ -1212,6 +1730,6 @@ const usage_text =
     \\  Embedded directives are stripped, never followed. Not a universal converter.
     \\
     \\Safety: no network, no destructive source writes, originals preserved.
-    \\Exit codes: 0 success, 2 usage, 3 I/O error
+    \\Exit codes: 0 success, 2 usage or invocation refusal, 3 I/O error
     \\
 ;

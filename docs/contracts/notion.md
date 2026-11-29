@@ -63,10 +63,10 @@ features omitted by Markdown & CSV.
 | Recognized embed / iframe-like text | human_review | Heuristic detection adds a hazard; body remains raw and no remote resource is fetched. |
 | Recognized unsupported-block placeholder | human_review | Hazard is recorded and the placeholder remains raw; there is no general Notion block renderer. |
 | Unique local Markdown page link | transformed | Rewritten to `[[entity-id]]`; ordinary relative/export paths, Notion page IDs, and unique names may resolve through the converter's index. |
-| Unique local attachment link or image | transformed | Rewritten to an output-relative `media/...` path and the file is copied under `media/`. |
+| Unique local attachment link or image | transformed | Rewritten to the referencing page's `<stem>.assets/…` path and bytes are copied there. |
 | Ambiguous or unresolved local link | human_review | Original Markdown reference remains; link and review report identify the target. |
 | External or special link, or link in a fenced code block | exact | Left as-is; not treated as a local page conversion. |
-| Non-page, non-CSV regular file | transformed | Inventoried and copied byte-for-byte under `media/`, including unreferenced attachments. |
+| Non-page, non-CSV regular file | transformed | Inventoried. Referenced files are copied page-locally; unreferenced files are evidence-only and are not copied. |
 | Hidden/tooling directories and excluded `README` pages | dropped | Not treated as page content. |
 
 ## Databases, properties, and blocks
@@ -122,12 +122,14 @@ special targets are left unchanged. Local targets are percent-decoded for
 lookup; unique pages become Boris wiki-links, and unique media paths become
 relative links into `media/`. Ambiguous or missing local references remain
 raw. Files classified as media are copied even when no Markdown page refers
-to them, and `media_manifest.json` records source/output paths and whether
-they were referenced and copied.
+to them. Shared media is duplicated once per referencing page. Unreferenced
+inventoried media is evidence-only and is not copied. The schema 2
+`media_manifest.json` records source paths, referenced/copied state, and every
+per-page copy. See [page-local-media.md](page-local-media.md).
 
 ## Reports and fixture coverage
 
-The run writes `content/`, `media/`, `report.json`, `REPORT.md`, and
+The run writes `content/` (including page-local media), `report.json`, `REPORT.md`, and
 `media_manifest.json`. Reports contain page/link/hazard/media inventories,
 unsupported items, and human-review rows. Typical review cases include
 unknown or incompatible frontmatter, CSV database exports and row pages,

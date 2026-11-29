@@ -10,17 +10,18 @@
 
 const std = @import("std");
 const Io = std.Io;
+const page_assets = @import("page_assets.zig");
 
 pub const format_id = "boris-obsidian-migration-lab";
-pub const schema_version: u32 = 1;
-pub const tool_version = "0.1.1";
+pub const schema_version: u32 = 2;
+pub const tool_version = "0.2.0";
 
 pub const max_entity_id_bytes: usize = 255;
 
 pub const RunOptions = struct {
     /// Obsidian vault root (never modified).
     vault_dir: []const u8,
-    /// Output root: content/ + assets/ + reports + manifests.
+    /// Output root: content/ (including page-local assets) + reports + manifests.
     out_dir: []const u8,
     quiet: bool = false,
 };
@@ -61,6 +62,8 @@ pub const LinkStatus = enum {
     heading_or_block,
     skipped_fence,
     unsupported_embed,
+    /// Resolved local media could not be copied into the page-local tree.
+    media_copy_rejected,
     /// Templater / `${…}` / `<%…%>` inside a wiki target — not a real note link.
     plugin_template,
 
@@ -72,6 +75,7 @@ pub const LinkStatus = enum {
             .heading_or_block => "heading_or_block",
             .skipped_fence => "skipped_fence",
             .unsupported_embed => "unsupported_embed",
+            .media_copy_rejected => "media_copy_rejected",
             .plugin_template => "plugin_template",
         };
     }
@@ -758,7 +762,6 @@ const PageEntry = struct {
 
 const AttachEntry = struct {
     vault_path: []const u8,
-    output_path: []const u8, // assets/{vault_path sanitized lightly}
 };
 
 const ResolveResult = union(enum) {
@@ -1017,6 +1020,9 @@ fn entityIdIsWikiSafe(id: []const u8) bool {
 
 fn rewriteBody(
     allocator: std.mem.Allocator,
+    io: Io,
+    vault: Io.Dir,
+    out_root: Io.Dir,
     source_path: []const u8,
     body: []const u8,
     page: *const PageEntry,
@@ -1024,7 +1030,9 @@ fn rewriteBody(
     findings: *std.ArrayList(LinkFinding),
     hazards: *std.ArrayList(Hazard),
     referenced_assets: *std.ArrayList([]const u8),
+    asset_planner: *page_assets.Planner,
 ) !struct { []u8, ConversionClass } {
+    _ = page;
     const hits = try scanWikiHits(allocator, body);
     defer allocator.free(hits);
 
@@ -1149,9 +1157,28 @@ fn rewriteBody(
             }
 
             if (attach) |a| {
-                // rewrite to markdown image or link
-                const rel = try relativeLink(allocator, page.output_path, a.output_path);
-                defer allocator.free(rel);
+                try referenced_assets.append(allocator, a.vault_path);
+                const rel_opt = try asset_planner.referenceAndCopy(io, vault, out_root, a.vault_path, a.vault_path);
+                if (rel_opt == null) {
+                    try out.appendSlice(allocator, raw_full);
+                    class = ConversionClass.worse(class, .human_review);
+                    const copy = asset_planner.copies.items[asset_planner.copies.items.len - 1];
+                    try findings.append(allocator, .{
+                        .source_path = source_path,
+                        .raw = try allocator.dupe(u8, raw_full),
+                        .target = try allocator.dupe(u8, hit.target),
+                        .status = .media_copy_rejected,
+                        .is_embed = true,
+                        .note = try std.fmt.allocPrint(allocator, "page-local media copy rejected: {s}", .{copy.status}),
+                    });
+                    try hazards.append(allocator, .{
+                        .kind = .unresolved_link,
+                        .source_path = source_path,
+                        .detail = try std.fmt.allocPrint(allocator, "media copy rejected for {s}: {s}", .{ a.vault_path, copy.status }),
+                    });
+                    continue;
+                }
+                const rel = rel_opt.?;
                 const alt = blk: {
                     var s: usize = 0;
                     for (a.vault_path, 0..) |c, i| {
@@ -1173,16 +1200,16 @@ fn rewriteBody(
                     try out.appendSlice(allocator, ")");
                 }
                 class = ConversionClass.worse(class, .transformed);
+                const copy = asset_planner.copies.items[asset_planner.copies.items.len - 1];
                 try findings.append(allocator, .{
                     .source_path = source_path,
                     .raw = try allocator.dupe(u8, raw_full),
                     .target = try allocator.dupe(u8, hit.target),
                     .status = .resolved,
-                    .resolved_to = try allocator.dupe(u8, a.output_path),
+                    .resolved_to = try allocator.dupe(u8, copy.output_path),
                     .is_embed = true,
-                    .note = "embed rewritten to Markdown link/image",
+                    .note = "embed rewritten to page-local Markdown link/image",
                 });
-                try referenced_assets.append(allocator, a.vault_path);
                 continue;
             }
 
@@ -1376,9 +1403,9 @@ pub const PageRecord = struct {
 
 pub const AttachmentManifestEntry = struct {
     source_path: []const u8,
-    output_path: []const u8,
     referenced: bool,
     copied: bool,
+    copies: []const page_assets.AssetCopy,
 };
 
 pub const UnsupportedItem = struct {
@@ -1433,6 +1460,27 @@ fn jsonEscapeAppend(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const 
     try buf.append(gpa, '"');
 }
 
+fn appendAssetCopiesJson(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, copies: []const page_assets.AssetCopy) !void {
+    try buf.appendSlice(gpa, "[");
+    for (copies, 0..) |c, i| {
+        if (i > 0) try buf.appendSlice(gpa, ",");
+        try buf.appendSlice(gpa, "{\"page_output_path\": ");
+        try jsonEscapeAppend(buf, gpa, c.page_output_path);
+        try buf.appendSlice(gpa, ",\"output_path\": ");
+        try jsonEscapeAppend(buf, gpa, c.output_path);
+        try buf.appendSlice(gpa, ",\"reference\": ");
+        try jsonEscapeAppend(buf, gpa, c.reference);
+        try buf.appendSlice(gpa, ",\"copied\": ");
+        try buf.appendSlice(gpa, if (c.copied) "true" else "false");
+        try buf.appendSlice(gpa, ",\"status\": ");
+        try jsonEscapeAppend(buf, gpa, c.status);
+        try buf.appendSlice(gpa, ",\"reason\": ");
+        try jsonEscapeAppend(buf, gpa, c.reason);
+        try buf.append(gpa, '}');
+    }
+    try buf.append(gpa, ']');
+}
+
 fn emitReportJson(gpa: std.mem.Allocator, report: Report) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(gpa);
@@ -1441,7 +1489,7 @@ fn emitReportJson(gpa: std.mem.Allocator, report: Report) ![]u8 {
     try buf.appendSlice(gpa, "  \"format\": \"");
     try buf.appendSlice(gpa, format_id);
     try buf.appendSlice(gpa, "\",\n");
-    try buf.appendSlice(gpa, "  \"schema_version\": 1,\n");
+    try buf.appendSlice(gpa, "  \"schema_version\": 2,\n");
     try buf.appendSlice(gpa, "  \"tool_version\": \"");
     try buf.appendSlice(gpa, tool_version);
     try buf.appendSlice(gpa, "\",\n");
@@ -1529,12 +1577,12 @@ fn emitReportJson(gpa: std.mem.Allocator, report: Report) ![]u8 {
         try buf.appendSlice(gpa, "    {\n");
         try buf.appendSlice(gpa, "      \"source_path\": ");
         try jsonEscapeAppend(&buf, gpa, a.source_path);
-        try buf.appendSlice(gpa, ",\n      \"output_path\": ");
-        try jsonEscapeAppend(&buf, gpa, a.output_path);
         try buf.appendSlice(gpa, ",\n      \"referenced\": ");
         try buf.appendSlice(gpa, if (a.referenced) "true" else "false");
         try buf.appendSlice(gpa, ",\n      \"copied\": ");
         try buf.appendSlice(gpa, if (a.copied) "true" else "false");
+        try buf.appendSlice(gpa, ",\n      \"copies\": ");
+        try appendAssetCopiesJson(&buf, gpa, a.copies);
         try buf.appendSlice(gpa, "\n    }");
         if (i + 1 < report.attachments.len) try buf.appendSlice(gpa, ",");
         try buf.append(gpa, '\n');
@@ -1682,16 +1730,20 @@ fn emitReportMd(gpa: std.mem.Allocator, report: Report) ![]u8 {
     }
     try buf.append(gpa, '\n');
 
-    try buf.appendSlice(gpa, "## Attachments\n\n");
+    try buf.appendSlice(gpa, "## Attachments\n\nReferenced media is duplicated into each referencing page's `<stem>.assets/` tree; unreferenced inventory is listed here but not copied.\n\n");
     for (report.attachments) |a| {
         try buf.appendSlice(gpa, "- `");
         try buf.appendSlice(gpa, a.source_path);
-        try buf.appendSlice(gpa, "` → `");
-        try buf.appendSlice(gpa, a.output_path);
         try buf.appendSlice(gpa, "`");
-        if (a.copied) try buf.appendSlice(gpa, " (copied)");
-        if (a.referenced) try buf.appendSlice(gpa, " (referenced)");
+        if (a.referenced) try buf.appendSlice(gpa, " (referenced)") else try buf.appendSlice(gpa, " (unreferenced; inventory only)");
         try buf.append(gpa, '\n');
+        for (a.copies) |c| {
+            try buf.appendSlice(gpa, "  - `");
+            try buf.appendSlice(gpa, c.output_path);
+            try buf.appendSlice(gpa, "` — ");
+            try buf.appendSlice(gpa, c.status);
+            try buf.append(gpa, '\n');
+        }
     }
     try buf.append(gpa, '\n');
 
@@ -1712,16 +1764,16 @@ fn appendMdCount(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, label: []const
 fn emitAttachmentsManifest(gpa: std.mem.Allocator, entries: []const AttachmentManifestEntry) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(gpa);
-    try buf.appendSlice(gpa, "{\n  \"format\": \"boris-obsidian-attachments-manifest\",\n  \"schema_version\": 1,\n  \"entries\": [\n");
+    try buf.appendSlice(gpa, "{\n  \"format\": \"boris-obsidian-attachments-manifest\",\n  \"schema_version\": 2,\n  \"policy\": \"Referenced local media is copied byte-for-byte into each referencing page sibling <stem>.assets tree; shared sources are duplicated per page. Unreferenced inventoried attachments are evidence-only and are not copied. No network fetch; inputs never modified.\",\n  \"entries\": [\n");
     for (entries, 0..) |a, i| {
         try buf.appendSlice(gpa, "    {\n      \"source_path\": ");
         try jsonEscapeAppend(&buf, gpa, a.source_path);
-        try buf.appendSlice(gpa, ",\n      \"output_path\": ");
-        try jsonEscapeAppend(&buf, gpa, a.output_path);
         try buf.appendSlice(gpa, ",\n      \"referenced\": ");
         try buf.appendSlice(gpa, if (a.referenced) "true" else "false");
         try buf.appendSlice(gpa, ",\n      \"copied\": ");
         try buf.appendSlice(gpa, if (a.copied) "true" else "false");
+        try buf.appendSlice(gpa, ",\n      \"copies\": ");
+        try appendAssetCopiesJson(&buf, gpa, a.copies);
         try buf.appendSlice(gpa, "\n    }");
         if (i + 1 < entries.len) try buf.appendSlice(gpa, ",");
         try buf.append(gpa, '\n');
@@ -1750,6 +1802,11 @@ fn ensureParent(io: Io, root: Io.Dir, rel_path: []const u8) !void {
 fn writeBytes(io: Io, root: Io.Dir, rel_path: []const u8, data: []const u8) !void {
     try ensureParent(io, root, rel_path);
     try root.writeFile(io, .{ .sub_path = rel_path, .data = data });
+}
+
+fn pathExists(io: Io, root: Io.Dir, path: []const u8) bool {
+    root.access(io, path, .{}) catch return false;
+    return true;
 }
 
 fn copyFileRel(io: Io, src_root: Io.Dir, src_rel: []const u8, dst_root: Io.Dir, dst_rel: []const u8) !void {
@@ -1898,10 +1955,8 @@ pub fn run(io: Io, gpa: std.mem.Allocator, opts: RunOptions) !void {
                 });
             },
             .attachment => {
-                const outp = try attachmentOutputPath(retain, f.rel_path);
                 try attach_list.append(retain, .{
                     .vault_path = f.rel_path,
-                    .output_path = outp,
                 });
             },
             .canvas => {
@@ -1950,6 +2005,7 @@ pub fn run(io: Io, gpa: std.mem.Allocator, opts: RunOptions) !void {
     var all_hazards: std.ArrayList(Hazard) = .empty;
     var human_review: std.ArrayList(HumanReview) = .empty;
     var referenced: std.ArrayList([]const u8) = .empty;
+    var asset_copies: std.ArrayList(page_assets.AssetCopy) = .empty;
 
     // Map parent display names → entity ids when possible (for FM parent field)
     // Build basename map for parent rewrite
@@ -2002,13 +2058,14 @@ pub fn run(io: Io, gpa: std.mem.Allocator, opts: RunOptions) !void {
         }
 
         var page_links: std.ArrayList(LinkFinding) = .empty;
-        const rewritten = try rewriteBody(retain, page.vault_path, body_src, page, &index, &page_links, &all_hazards, &referenced);
+        var asset_planner = try page_assets.Planner.init(retain, page.output_path);
+        const rewritten = try rewriteBody(retain, io, vault, out_root, page.vault_path, body_src, page, &index, &page_links, &all_hazards, &referenced, &asset_planner);
         class = ConversionClass.worse(class, rewritten[1]);
         const new_body = rewritten[0];
 
         for (page_links.items) |lf| {
             try all_links.append(retain, lf);
-            if (lf.status == .unresolved or lf.status == .ambiguous or lf.status == .heading_or_block or lf.status == .unsupported_embed or lf.status == .plugin_template) {
+            if (lf.status == .unresolved or lf.status == .ambiguous or lf.status == .heading_or_block or lf.status == .unsupported_embed or lf.status == .media_copy_rejected or lf.status == .plugin_template) {
                 try human_review.append(retain, .{
                     .source_path = page.vault_path,
                     .reason = lf.status.jsonName(),
@@ -2071,6 +2128,7 @@ pub fn run(io: Io, gpa: std.mem.Allocator, opts: RunOptions) !void {
         // ensure trailing newline
         if (md.items.len == 0 or md.items[md.items.len - 1] != '\n') try md.append(retain, '\n');
 
+        try asset_copies.appendSlice(retain, asset_planner.copies.items);
         try writeBytes(io, out_root, page.output_path, md.items);
 
         if (class != .exact) {
@@ -2124,33 +2182,33 @@ pub fn run(io: Io, gpa: std.mem.Allocator, opts: RunOptions) !void {
         }
     }.less);
 
-    // Attachments: copy all inventoried (deterministic inventory); mark referenced
+    // Attachments: referenced sources already have per-page copies planned and
+    // materialized during rewriting. Unreferenced sources remain inventory-only.
     var attach_manifest: std.ArrayList(AttachmentManifestEntry) = .empty;
 
     for (index.attachments) |a| {
-        var is_ref = false;
-        for (referenced.items) |r| {
-            if (std.mem.eql(u8, r, a.vault_path)) {
-                is_ref = true;
-                break;
+        var copies: std.ArrayList(page_assets.AssetCopy) = .empty;
+        var any_copied = false;
+        for (asset_copies.items) |copy| {
+            if (std.mem.eql(u8, copy.source_path, a.vault_path)) {
+                try copies.append(retain, copy);
+                any_copied = any_copied or copy.copied;
             }
         }
-        const copy_ok = blk: {
-            copyFileRel(io, vault, a.vault_path, out_root, a.output_path) catch break :blk false;
-            break :blk true;
-        };
-        if (!copy_ok) {
-            try human_review.append(retain, .{
-                .source_path = a.vault_path,
-                .reason = "attachment_copy_failed",
-                .detail = a.output_path,
-            });
+        var is_ref = copies.items.len > 0;
+        if (!is_ref) {
+            for (referenced.items) |r| {
+                if (std.mem.eql(u8, r, a.vault_path)) {
+                    is_ref = true;
+                    break;
+                }
+            }
         }
         try attach_manifest.append(retain, .{
             .source_path = a.vault_path,
-            .output_path = a.output_path,
             .referenced = is_ref,
-            .copied = copy_ok,
+            .copied = any_copied,
+            .copies = try copies.toOwnedSlice(retain),
         });
     }
 
@@ -2233,8 +2291,8 @@ pub fn run(io: Io, gpa: std.mem.Allocator, opts: RunOptions) !void {
 
     if (!opts.quiet) {
         std.debug.print(
-            "obsidian-migration-lab: wrote {s}/content/, {s}/assets/, {s}/report.json, {s}/REPORT.md, {s}/attachments_manifest.json\n",
-            .{ opts.out_dir, opts.out_dir, opts.out_dir, opts.out_dir, opts.out_dir },
+            "obsidian-migration-lab: wrote {s}/content/, {s}/report.json, {s}/REPORT.md, {s}/attachments_manifest.json\n",
+            .{ opts.out_dir, opts.out_dir, opts.out_dir, opts.out_dir },
         );
     }
 }
@@ -2340,13 +2398,6 @@ test "parseFrontmatterLite: keeps closed keys drops unknown" {
     try std.testing.expect(std.mem.indexOf(u8, src[fm.body_offset..], "Body") != null);
 }
 
-test "relativeLink: nested page to assets" {
-    const gpa = std.testing.allocator;
-    const rel = try relativeLink(gpa, "content/Notes/Alpha.md", "assets/Attachments/diagram.png");
-    defer gpa.free(rel);
-    try std.testing.expectEqualStrings("../../assets/Attachments/diagram.png", rel);
-}
-
 test "isSkippedDirName: obsidian git node_modules" {
     try std.testing.expect(isSkippedDirName(".obsidian"));
     try std.testing.expect(isSkippedDirName(".git"));
@@ -2398,7 +2449,7 @@ test "fixture: obsidian end-to-end determinism + immutability + link resolution"
     try std.testing.expectEqualStrings(aa, ab);
 
     try std.testing.expect(std.mem.indexOf(u8, ja, "\"format\": \"boris-obsidian-migration-lab\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ja, "\"schema_version\": 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ja, "\"schema_version\": 2") != null);
     try std.testing.expect(std.mem.indexOf(u8, ja, "\"pages\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, ja, "\"links\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, ja, "\"hazards\"") != null);
@@ -2483,12 +2534,14 @@ test "fixture: obsidian end-to-end determinism + immutability + link resolution"
     // Embed image rewritten
     const embeds = try readFileAlloc(io, a, "content/Embeds.md", gpa);
     defer gpa.free(embeds);
-    try std.testing.expect(std.mem.indexOf(u8, embeds, "assets/Attachments/diagram.png") != null or std.mem.indexOf(u8, embeds, "diagram.png") != null);
+    try std.testing.expect(std.mem.indexOf(u8, embeds, "![diagram.png](Embeds.assets/Attachments/diagram.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, embeds, "../assets/") == null);
 
     // Attachment copied
-    const png = try readFileAlloc(io, a, "assets/Attachments/diagram.png", gpa);
+    const png = try readFileAlloc(io, a, "content/Embeds.assets/Attachments/diagram.png", gpa);
     defer gpa.free(png);
     try std.testing.expectEqualStrings(before_png, png);
+    try std.testing.expect(!pathExists(io, a, "assets/Attachments/diagram.png"));
 
     // Source immutability
     const after = try readFileAlloc(io, vault_dir, "Notes/Alpha.md", gpa);

@@ -8,7 +8,7 @@ Standalone **migration laboratory** for bringing existing sites into Boris.
 | **astro-import-plan** | Explicit Astro plain-Markdown content root | Read-only source snapshot + deterministic proposed-action plan |
 | **astro-import-apply** | Reviewed Slice A plan + adjacent snapshot | Atomic first publication to a new Boris source tree |
 | **wordpress** | WordPress WXR/XML + optional local media | Boris-ready Markdown under `content/` + review reports |
-| **instagram** | Unpacked Instagram data-download (Takeout) | Boris Markdown + generated theme assets + reports |
+| **instagram** | Unpacked Instagram data-download (Takeout) | Boris Markdown with page-local media + generated theme shell + reports |
 | **obsidian** | Local Obsidian vault directory | Boris Markdown + attachments inventory + review reports |
 | **tinderbox-inventory** | Tinderbox `.tbx` XML document | Read-only `inventory.json` + `INVENTORY.md` |
 | **tinderbox** | Tinderbox `.tbx` XML document | Candidate Boris Markdown + conversion reports |
@@ -67,7 +67,7 @@ repository.
 | Mastodon format id | `boris-mastodon-migration-lab` |
 | Evernote ENEX format id | `boris-enex-migration-lab` |
 | Substack format id | `boris-substack-migration-lab` |
-| Schema | Instagram **`2`**; Astro/Obsidian/Notion/Filed/Starlight/Asset-filename/Theme-archaeology/Theme-materialize/Tinderbox/Hugo/Jekyll/Ghost/MkDocs/Mastodon/ENEX/Substack `1`; WordPress **`3`** |
+| Schema | Instagram **`3`**; Obsidian/Notion **`2`**; Astro/Filed/Starlight/Asset-filename/Theme-archaeology/Theme-materialize/Tinderbox/Hugo/Jekyll/Ghost/MkDocs/Mastodon/ENEX/Substack `1`; WordPress **`3`** |
 
 Companion author guide: [`docs/MIGRATION.md`](docs/MIGRATION.md).
 
@@ -307,6 +307,8 @@ zig build test   # with BORIS_BIN exported or `boris` on PATH (see Boris pins)
 |------|---------|---------|
 | `-h`, `--help` | | Print usage; exit 0 |
 | `-q`, `--quiet` | off | Suppress progress lines |
+| `--list-modes --json` | off | Print the deterministic mode catalog as JSON on stdout and exit 0 |
+| `--progress-json` | off | Print machine-readable NDJSON progress records on stderr and suppress human progress lines |
 | `--mode=MODE` | `astro` | `astro`, `astro-import-plan`, `astro-import-apply`, `wordpress` (`wp` / `wxr`), `wordpress-theme` (`wp-theme` / `kubrick-theme`), `instagram` (`ig` / `takeout`), `obsidian` (`obs` / `vault`), `tinderbox-inventory` (`tbx-inventory` / `tinderbox-inv`), `tinderbox` (`tinderbox-emit` / `tbx`), `notion` (`md-csv` / `notion-export`), `filed` (`filed-fyi`), `filed-scan`, `starlight` (`sl` / `evcc`), `asset-filename` (`assets` / `asset-compat` / `filename-compat`), `theme-archaeology` (`theme` / `theme-arch` / `theme-inventory`), `theme-materialize` (`materialize` / `theme-materialise`), `link-audit` (`links` / `output-audit`), `frontmatter-review` (`fm-review` / `fmreview`), `hugo-inventory` (`hugo-inv`), `hugo` (`hugo-emit`), `jekyll-inventory` (`jekyll-inv` / `jekyll-archaeology`), `jekyll` (`jekyll-emit`), `ghost-inventory` (`ghost-inv`), `ghost`, `mkdocs-inventory` (`mkdocs-inv`), `mkdocs` (`mkdocs-emit`), `mastodon-inventory` (`mastodon-inv` / `masto-inventory`), `mastodon` (`masto` / `mastodon-emit`), `atproto-inventory` (`atproto-inv`), `atproto` (`atproto-emit`), `enex-inventory` (`enex-inv`), `enex` (`enex-emit`), `substack-inventory` (`substack-inv`), or `substack` (`substack-emit`) |
 | `--out=DIR` | `migration-report` | Output directory (**must differ from inputs**); must be explicit for `astro-import-plan` |
 | `--root=DIR` | `.` | Astro archaeology root, Starlight project root, asset-filename content tree, theme scan root, Hugo project root for `hugo` / `hugo-inventory`, Jekyll site source root, generated HTML tree for `link-audit`, MkDocs project root for `mkdocs-inventory` / `mkdocs`, unpacked Ghost export root for `ghost-inventory` / `ghost`, unpacked Mastodon archive for `mastodon` / `mastodon-inventory`, AT Protocol export root for `atproto-inventory` / `atproto`, Evernote `*.enex` directory for `enex-inventory` / `enex`, or unpacked Substack export root for `substack-inventory` / `substack`; must be explicit for `astro-import-plan` |
@@ -330,7 +332,19 @@ zig build test   # with BORIS_BIN exported or `boris` on PATH (see Boris pins)
 | `--max-pages=N` | `40` | Starlight converted-page cap (dogfood often 40–80) |
 | `--boris=PATH` | `BORIS_BIN` / PATH | Product `boris` binary for Starlight compile verification; falls back to `BORIS_BIN` then `boris` on PATH |
 
-Exit codes: **0** success, **2** usage, **3** I/O error.
+| Exit code | Meaning |
+|-----------|---------|
+| 0 | Success |
+| 2 | Usage error or invocation refusal: unknown or invalid flags, missing required flags, input/output overlap, a symlink in an input or output path, or an unowned non-empty `--out` |
+| 3 | I/O or conversion failure after the invocation is accepted |
+
+#### Machine-readable output
+
+`--list-modes --json` writes one JSON document to stdout. Its `schema_version` is 1. Each entry in `modes` comes from the registry in `modes.zig` and includes the canonical `name`, `aliases`, `kind`, `family`, optional `inventory_mode`, `format_id`, `format_schema`, mode-specific `flags`, and `writes`. A flag row uses `input` or `output` for path arguments, `file` or `dir` for the path kind, and `extension` for a required file extension. The output is byte-stable across runs.
+
+`--progress-json` writes one NDJSON record per line to stderr and suppresses human progress lines. The first record is `{"event":"hello","tool":"boris-migration-lab/<version>","progress_schema":1}`. A migration run then emits `phase-started` and `phase-finished` records for validation and for the mode kind, followed by one final record. Success ends in a `done` record with `exit` and `outputs`. Failure ends in an `error` record with `code`, `message`, and optional `path`. Records contain paths and diagnostic text, never file contents.
+
+If argument parsing fails before a mode starts, `--progress-json` still emits the `hello` record and a final `error` record.
 
 ---
 
@@ -942,8 +956,8 @@ local dogfood; keep upstream clones on `/tmp` only.
 ```text
 content/
   <entity-id>.md           # one file per discovered page (ids stripped from paths)
-media/
-  ...                      # copied local attachments (bytes unchanged)
+content/
+  ...                      # page-local `<stem>.assets/` media bytes
 report.json
 REPORT.md
 media_manifest.json        # deterministic source→output inventory
@@ -995,8 +1009,8 @@ zig build run -- --mode=notion \
 ```text
 content/
   <entity-id>.md           # one file per vault note (path-mapped id)
-assets/
-  <vault-relative-path>    # inventoried local attachments (copied)
+content/
+  ...                      # page-local `<stem>.assets/` attachment bytes
 report.json
 REPORT.md
 attachments_manifest.json
@@ -1011,7 +1025,7 @@ attachments_manifest.json
 | Entity ids | Vault-relative path → wiki-safe id (spaces → `-`; case preserved) |
 | Wiki links | Rewrite `[[Note]]` / `[[Note\|alias]]` only when the target resolves **unambiguously** |
 | Embeds | Rewrite unambiguous `![[asset]]` to Markdown image/link; flatten unambiguous note embeds to `[[entity-id]]` |
-| Attachments | Copy/inventory into `assets/` + deterministic `attachments_manifest.json` |
+| Attachments | Copy referenced bytes page-locally (duplicating shared sources per page); unreferenced inventory is evidence-only in schema 2 `attachments_manifest.json` |
 | Review report | Unresolved, ambiguous, heading/block refs, Canvas, Dataview, plugin syntax, unsupported embeds |
 
 ### What phase-1 does **not** do
@@ -1159,7 +1173,6 @@ theme/
   layouts/main.html
   footer.html
   assets/css/site.css
-  assets/media/instagram/...   # copied source media with human public names (bytes unchanged)
 report.json
 REPORT.md
 media_manifest.json            # clean provenance for a later enrichment pass (no OCR)
@@ -1173,9 +1186,11 @@ control syntax are escaped, while validated `@mentions` and generated hashtag
 links are the only links injected by the transformer. Dates, media, and archive
 feed cards are human-readable; source paths and conversion evidence stay out of
 the visible page body.
-Present media is copied unchanged into `theme/assets/media/instagram/<kind>/…`
+Present media is copied unchanged into the owning page's `<stem>.assets/` tree
 with a deterministic human destination derived from the final record identity:
 `YYYY-MM-DD-caption-slug-01.jpg`, `-02`, and so on in source carousel order.
+Archive-trunk feed covers are deterministic second copies under
+`content/instagram.assets/`; post media is never theme-owned.
 Only lowercase `jpg`, `jpeg`, `png`, `gif`, `webp`, `mp4`, and `mov` extensions
 are accepted for public destinations. The original Instagram URI is retained in
 the manifest and hidden page provenance as audit evidence; it is never used as
@@ -1535,5 +1550,7 @@ Notion `report.json` top-level fields (stable order):
 format, schema_version, tool_version, source_export, summary,
 pages, links, hazards, media, unsupported_items, human_review
 ```
+
+Obsidian and Notion media manifests are schema 2; Instagram report/manifest schemas are 3/2 for the page-local media contract in [`docs/contracts/page-local-media.md`](docs/contracts/page-local-media.md).
 
 Bump `schema_version` if field meaning or required shape changes.

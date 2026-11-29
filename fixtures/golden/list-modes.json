@@ -1,0 +1,471 @@
+{
+  "tool": "boris-migration-lab/0.8.1",
+  "schema_version": 1,
+  "modes": [
+    {
+      "name": "astro",
+      "aliases": [],
+      "kind": "inventory",
+      "family": "static-site-generators",
+      "format_id": "boris-astro-migration-lab",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--root", "required": false, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["report.json", "REPORT.md"]
+    },
+    {
+      "name": "astro-import-plan",
+      "aliases": [],
+      "kind": "plan",
+      "family": "static-site-generators",
+      "format_id": "boris-astro-import-plan",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--content-root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--project-id", "required": true, "value": "string"},
+        {"flag": "--previous-manifest", "required": false, "value": "string", "input": "file", "extension": ".json"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["source_snapshot.json", "import_plan.json", "REPORT.md"]
+    },
+    {
+      "name": "astro-import-apply",
+      "aliases": [],
+      "kind": "apply",
+      "family": "static-site-generators",
+      "format_id": "boris-astro-import-apply",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--content-root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--project-id", "required": true, "value": "string"},
+        {"flag": "--plan", "required": true, "value": "string", "input": "file", "extension": ".json"},
+        {"flag": "--destination", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["content/**", ".boris-astro-import/**"]
+    },
+    {
+      "name": "wordpress",
+      "aliases": ["wp", "wxr"],
+      "kind": "emit",
+      "family": "wordpress",
+      "format_id": "boris-wordpress-migration-lab",
+      "format_schema": 3,
+      "flags": [
+        {"flag": "--wxr", "required": true, "value": "string", "input": "file", "extension": ".xml"},
+        {"flag": "--media", "required": false, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["content/**", "media_manifest.json", "report.json", "REPORT.md"]
+    },
+    {
+      "name": "wordpress-theme",
+      "aliases": ["wp-theme", "kubrick-theme"],
+      "kind": "inventory",
+      "family": "wordpress",
+      "format_id": "boris-wordpress-theme-archaeology-lab",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["inventory.json", "slot_mapping.json", "manual_review.json", "prototype/main.html", "report.json", "REPORT.md"]
+    },
+    {
+      "name": "instagram",
+      "aliases": ["ig", "takeout"],
+      "kind": "emit",
+      "family": "social-archives",
+      "format_id": "boris-instagram-migration-lab",
+      "format_schema": 3,
+      "flags": [
+        {"flag": "--dump", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["content/**", "theme/**", "media_manifest.json", "report.json", "REPORT.md"]
+    },
+    {
+      "name": "obsidian",
+      "aliases": ["obs", "vault"],
+      "kind": "emit",
+      "family": "note-exports",
+      "format_id": "boris-obsidian-migration-lab",
+      "format_schema": 2,
+      "flags": [
+        {"flag": "--vault", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["content/**", "assets/**", "attachments_manifest.json", "report.json", "REPORT.md"]
+    },
+    {
+      "name": "tinderbox-inventory",
+      "aliases": ["tbx-inventory", "tinderbox-inv"],
+      "kind": "inventory",
+      "family": "note-exports",
+      "format_id": "boris-tinderbox-migration-lab",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--tbx", "required": true, "value": "string", "input": "file", "extension": ".tbx"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["inventory.json", "INVENTORY.md"]
+    },
+    {
+      "name": "tinderbox",
+      "aliases": ["tinderbox-emit", "tbx"],
+      "kind": "emit",
+      "family": "note-exports",
+      "inventory_mode": "tinderbox-inventory",
+      "format_id": "boris-tinderbox-migration-lab",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--tbx", "required": true, "value": "string", "input": "file", "extension": ".tbx"},
+        {"flag": "--gate", "required": false, "value": "none"},
+        {"flag": "--relation-kinds", "required": false, "value": "string"},
+        {"flag": "--relation-map", "required": false, "value": "string"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["content/**", "report.json", "REPORT.md"]
+    },
+    {
+      "name": "notion",
+      "aliases": ["md-csv", "notion-export"],
+      "kind": "emit",
+      "family": "note-exports",
+      "format_id": "boris-notion-migration-lab",
+      "format_schema": 2,
+      "flags": [
+        {"flag": "--export", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["content/**", "media/**", "media_manifest.json", "report.json", "REPORT.md"]
+    },
+    {
+      "name": "filed",
+      "aliases": ["filed-fyi"],
+      "kind": "emit",
+      "family": "static-site-generators",
+      "format_id": "boris-filed-fyi-migration-lab",
+      "format_schema": 2,
+      "flags": [
+        {"flag": "--filed-root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["content/changelog/**", "content/releases/**", "provenance_manifest.json", "report.json", "REPORT.md"]
+    },
+    {
+      "name": "filed-scan",
+      "aliases": [],
+      "kind": "inventory",
+      "family": "static-site-generators",
+      "format_id": "boris-filed-native-scan",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["migration-manifest.json", "source-disposition.jsonl", "frontmatter-ledger.jsonl", "identity-candidates.jsonl", "identity-collisions.jsonl", "parent-candidates.jsonl", "relation-candidates.jsonl", "link-ledger.jsonl", "component-ledger.jsonl", "asset-ledger.jsonl", "malformed-records.jsonl", "REPORT.md"]
+    },
+    {
+      "name": "starlight",
+      "aliases": ["sl", "evcc"],
+      "kind": "emit",
+      "family": "static-site-generators",
+      "format_id": "boris-starlight-migration-lab",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--locale", "required": false, "value": "string"},
+        {"flag": "--max-pages", "required": false, "value": "integer"},
+        {"flag": "--boris", "required": false, "value": "string", "input": "file"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["content/**", "route_map.json", "selection_manifest.json", "unsupported_manifest.json", "assets_manifest.json", "nav_flatten.json", "provenance_manifest.json", "link_review.json", "heading_fragments.json", "boundary_manifest.json", "compile_report.json", "report.json", "REPORT.md"]
+    },
+    {
+      "name": "asset-filename",
+      "aliases": ["assets", "asset-compat", "filename-compat"],
+      "kind": "utility",
+      "family": "utilities",
+      "format_id": "boris-asset-filename-lab",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["content/**", "asset_filename_manifest.json", "rewrite_manifest.json", "report.json", "REPORT.md"]
+    },
+    {
+      "name": "theme-archaeology",
+      "aliases": ["theme", "theme-arch", "theme-inventory"],
+      "kind": "inventory",
+      "family": "static-site-generators",
+      "format_id": "boris-theme-archaeology-lab",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["adaptation_ledger.json", "report.json", "REPORT.md", "BOUNDARY.md"]
+    },
+    {
+      "name": "theme-materialize",
+      "aliases": ["theme-materialise", "materialize"],
+      "kind": "emit",
+      "family": "static-site-generators",
+      "format_id": "boris-theme-materialize-lab",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--ledger", "required": true, "value": "string", "input": "file", "extension": ".json"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["theme/**", "materialize-manifest.json", "MATERIALIZE-REPORT.md", "PROVENANCE.md"]
+    },
+    {
+      "name": "link-audit",
+      "aliases": ["links", "output-audit"],
+      "kind": "utility",
+      "family": "utilities",
+      "format_id": "boris-link-audit-lab",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["link_audit.json", "REPORT.md"]
+    },
+    {
+      "name": "frontmatter-review",
+      "aliases": ["fm-review", "fmreview"],
+      "kind": "utility",
+      "family": "utilities",
+      "format_id": "boris-frontmatter-review-lab",
+      "format_schema": 2,
+      "flags": [
+        {"flag": "--content", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["frontmatter_review.json", "FRONTMATTER_REVIEW.md"]
+    },
+    {
+      "name": "hugo-inventory",
+      "aliases": ["hugo-inv"],
+      "kind": "inventory",
+      "family": "static-site-generators",
+      "format_id": "boris-hugo-migration-lab",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["inventory.json", "INVENTORY.md"]
+    },
+    {
+      "name": "hugo",
+      "aliases": ["hugo-emit"],
+      "kind": "emit",
+      "family": "static-site-generators",
+      "inventory_mode": "hugo-inventory",
+      "format_id": "boris-hugo-migration-lab",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["content/**", "assets/**", "provenance/<entity-id>.json", "redirects.json", "report.json", "REPORT.md"]
+    },
+    {
+      "name": "jekyll-inventory",
+      "aliases": ["jekyll-inv", "jekyll-archaeology"],
+      "kind": "inventory",
+      "family": "static-site-generators",
+      "format_id": "boris-jekyll-migration-lab",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["inventory.json", "INVENTORY.md"]
+    },
+    {
+      "name": "jekyll",
+      "aliases": ["jekyll-emit"],
+      "kind": "emit",
+      "family": "static-site-generators",
+      "inventory_mode": "jekyll-inventory",
+      "format_id": "boris-jekyll-migration-lab",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["content/**", "provenance/<entity-id>.json", "report.json", "REPORT.md"]
+    },
+    {
+      "name": "ghost-inventory",
+      "aliases": ["ghost-inv"],
+      "kind": "inventory",
+      "family": "publishing-platforms",
+      "format_id": "boris-ghost-migration-lab",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["inventory.json", "INVENTORY.md"]
+    },
+    {
+      "name": "ghost",
+      "aliases": [],
+      "kind": "emit",
+      "family": "publishing-platforms",
+      "inventory_mode": "ghost-inventory",
+      "format_id": "boris-ghost-migration-lab",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["content/**", "provenance_manifest.json", "report.json", "REPORT.md"]
+    },
+    {
+      "name": "mkdocs-inventory",
+      "aliases": ["mkdocs-inv"],
+      "kind": "inventory",
+      "family": "static-site-generators",
+      "format_id": "boris-mkdocs-migration-lab",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["inventory.json", "INVENTORY.md"]
+    },
+    {
+      "name": "mkdocs",
+      "aliases": ["mkdocs-emit"],
+      "kind": "emit",
+      "family": "static-site-generators",
+      "inventory_mode": "mkdocs-inventory",
+      "format_id": "boris-mkdocs-migration-lab",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["content/**", "inventory.json", "INVENTORY.md", "report.json", "REPORT.md", "provenance_manifest.json"]
+    },
+    {
+      "name": "mastodon-inventory",
+      "aliases": ["mastodon-inv", "masto-inventory"],
+      "kind": "inventory",
+      "family": "social-archives",
+      "format_id": "boris-mastodon-migration-lab",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["inventory.json", "INVENTORY.md"]
+    },
+    {
+      "name": "mastodon",
+      "aliases": ["masto", "mastodon-emit"],
+      "kind": "emit",
+      "family": "social-archives",
+      "inventory_mode": "mastodon-inventory",
+      "format_id": "boris-mastodon-migration-lab",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["content/mastodon/**", "inventory.json", "INVENTORY.md", "report.json", "REPORT.md", "provenance_manifest.json"]
+    },
+    {
+      "name": "atproto",
+      "aliases": ["atproto-emit"],
+      "kind": "emit",
+      "family": "social-archives",
+      "inventory_mode": "atproto-inventory",
+      "format_id": "boris-atproto-migration-lab",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["content/**", "report.json", "REPORT.md", "provenance.json"]
+    },
+    {
+      "name": "atproto-inventory",
+      "aliases": ["atproto-inv"],
+      "kind": "inventory",
+      "family": "social-archives",
+      "format_id": "boris-atproto-migration-lab",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["inventory.json", "INVENTORY.md"]
+    },
+    {
+      "name": "enex-inventory",
+      "aliases": ["enex-inv"],
+      "kind": "inventory",
+      "family": "note-exports",
+      "format_id": "boris-enex-migration-lab",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["inventory.json", "INVENTORY.md"]
+    },
+    {
+      "name": "enex",
+      "aliases": ["enex-emit"],
+      "kind": "emit",
+      "family": "note-exports",
+      "inventory_mode": "enex-inventory",
+      "format_id": "boris-enex-migration-lab",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["content/**", "inventory.json", "INVENTORY.md", "report.json", "REPORT.md", "provenance_manifest.json"]
+    },
+    {
+      "name": "substack-inventory",
+      "aliases": ["substack-inv"],
+      "kind": "inventory",
+      "family": "publishing-platforms",
+      "format_id": "boris-substack-migration-lab",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["inventory.json", "INVENTORY.md"]
+    },
+    {
+      "name": "substack",
+      "aliases": ["substack-emit"],
+      "kind": "emit",
+      "family": "publishing-platforms",
+      "inventory_mode": "substack-inventory",
+      "format_id": "boris-substack-migration-lab",
+      "format_schema": 1,
+      "flags": [
+        {"flag": "--root", "required": true, "value": "string", "input": "dir"},
+        {"flag": "--out", "required": true, "value": "string", "output": "dir"}
+      ],
+      "writes": ["content/**", "inventory.json", "INVENTORY.md", "report.json", "REPORT.md", "provenance_manifest.json"]
+    }
+  ]
+}

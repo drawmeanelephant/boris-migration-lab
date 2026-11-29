@@ -43,12 +43,12 @@ below as `human_review`.
 | Ambiguous or unresolved `[[target]]` | human_review | Raw link remains in the body and the link/hazard is reported. |
 | `[[Note#Heading]]` or `[[Note#^block]]` | human_review | Heading/block references are not rewritten or validated; original syntax remains. |
 | Wiki link inside a fenced code block | exact | Left unchanged and recorded as `skipped_fence`; it is not treated as an active page link. |
-| Unique `![[image.ext]]` attachment embed | transformed | Rewritten to a Markdown image; the target attachment is copied under `assets/`. |
-| Unique `![[file.ext]]` non-image attachment embed | transformed | Rewritten to a Markdown link; the target attachment is copied under `assets/`. |
+| Unique `![[image.ext]]` attachment embed | transformed | Rewritten to a Markdown image; bytes are copied into the referencing page's `<stem>.assets/` tree. |
+| Unique `![[file.ext]]` non-image attachment embed | transformed | Rewritten to a Markdown link; bytes are copied into the referencing page's `<stem>.assets/` tree. |
 | Unique `![[Other Note]]` note embed | transformed | Flattened to `[[entity-id]]`; Boris does not receive an inline/live Obsidian embed. `note_embed` evidence remains in the report. |
 | Missing or ambiguous embed target | human_review | Embed syntax remains raw and the finding is recorded. |
 | Sized embed such as `![[image.png\|400]]` | human_review | Numeric size form is unsupported and left raw. |
-| Non-Markdown/non-Canvas regular file | transformed | Inventoried and copied under `assets/<sanitized-vault-path>`, including unreferenced attachments. |
+| Non-Markdown/non-Canvas regular file | transformed | Inventoried. Referenced files are copied page-locally; unreferenced files are evidence-only and are not copied. |
 | `.canvas` file | human_review | Inventoried as Canvas but not converted to a page or copied as an attachment; listed as unsupported and in human review. |
 | Dataview / DataviewJS query | human_review | Never evaluated. Recognized query fences remain raw and add hazard/review evidence. |
 | Tasks plugin fence, inline `$=` query, or possible `key:: value` field | human_review | Never executed or interpreted; raw body text stays, with heuristic plugin-syntax evidence. |
@@ -107,11 +107,13 @@ a Boris parent or a folder-derived tag. Parentage must be explicit in
 supported frontmatter and must resolve to a safe Boris entity ID.
 
 All regular files other than `.md` pages and `.canvas` files are inventoried as
-attachments. The converter copies these files, referenced or not, under
-`assets/`, preserving directory structure while sanitizing output path
-segments. The deterministic `attachments_manifest.json` records each source
-path, output path, whether it was referenced, and whether copying succeeded.
-Copy failures are review findings. No remote attachment or embed is fetched.
+attachments. Referenced attachments are copied byte-for-byte into each
+referencing page's `<stem>.assets/` tree; shared attachments are duplicated per
+page. Unreferenced attachments are evidence-only and are not copied. The schema
+2 `attachments_manifest.json` records each source path, whether it was
+referenced/copied, and every per-page copy. Copy failures are review findings.
+No remote attachment or embed is fetched. See
+[page-local-media.md](page-local-media.md).
 
 ## Obsidian-only constructs
 
@@ -128,7 +130,7 @@ and templater-like syntax inside a wiki target is specifically reported as
 
 ## Reports and edge cases
 
-The run emits `content/`, `assets/`, `report.json`, `REPORT.md`, and
+The run emits `content/` (including page-local media), `report.json`, `REPORT.md`, and
 `attachments_manifest.json`. The report records page conversions, link
 statuses, hazards, unsupported items, attachments, and human-review rows.
 Entity-ID collisions are deterministically disambiguated, not silently
