@@ -12,8 +12,8 @@ const std = @import("std");
 const Io = std.Io;
 
 pub const format_id = "boris-instagram-migration-lab";
-pub const schema_version: u32 = 2;
-pub const tool_version = "0.2.0";
+pub const schema_version: u32 = 3;
+pub const tool_version = "0.3.0";
 
 /// Enough for `{entity_id}.html` (product entity ids max 255 bytes + suffix).
 const maxEntityIdHrefBytes: usize = 255 + ".html".len;
@@ -67,7 +67,11 @@ pub const MediaItem = struct {
     encoding_suspect: bool = false,
     present: bool = false,
     destination_rejected: bool = false,
-    theme_rel: []const u8 = "", // assets/media/...
+    /// Page-sibling reference emitted by the owning record (`<stem>.assets/…`).
+    asset_ref: []const u8 = "",
+    /// Archive-trunk-local copy when this media is also used as a feed cover.
+    trunk_asset_ref: []const u8 = "",
+    trunk_asset_path: []const u8 = "",
 };
 
 pub const RecordKind = enum {
@@ -112,7 +116,10 @@ pub const IgRecord = struct {
 pub const MediaManifestEntry = struct {
     entity_id: []const u8,
     source_uri: []const u8,
-    theme_asset: []const u8,
+    content_asset: []const u8,
+    reference: []const u8 = "",
+    trunk_asset: []const u8 = "",
+    trunk_reference: []const u8 = "",
     status: []const u8, // present | missing | video | skipped
     kind: []const u8,
     creation_timestamp: ?i64,
@@ -1166,7 +1173,7 @@ fn assignEntityIds(retain: std.mem.Allocator, records: []IgRecord) !void {
             try notes.append(retain, try retain.dupe(u8, "carousel: multiple media items"));
         }
         for (rec.media) |m| {
-            if (isVideoThemeAsset(m.theme_rel) or std.mem.endsWith(u8, m.uri, ".mp4") or std.mem.endsWith(u8, m.uri, ".mov")) {
+            if (isVideoMediaAsset(m.asset_ref) or std.mem.endsWith(u8, m.uri, ".mp4") or std.mem.endsWith(u8, m.uri, ".mov")) {
                 rec.conversion = ConversionClass.worse(rec.conversion, .transformed);
                 try notes.append(retain, try retain.dupe(u8, "video media present (no embed; path preserved)"));
             }
@@ -1203,10 +1210,10 @@ fn classifyMediaPresence(io: Io, dump: Io.Dir, rec: *IgRecord, retain: std.mem.A
 
         // A hostile or corrupt dump can name a path that escapes the dump on
         // read and the output root on write. Refuse before touching the
-        // filesystem, and leave `theme_rel` empty so the copy pass skips it.
+        // filesystem, and leave `asset_ref` empty so the copy pass skips it.
         if (!isSafeMediaUri(uri)) {
             m.present = false;
-            m.theme_rel = "";
+            m.asset_ref = "";
             rec.conversion = ConversionClass.worse(rec.conversion, .human_review);
             var unsafe_notes: std.ArrayList([]const u8) = .empty;
             try unsafe_notes.appendSlice(retain, rec.notes);
@@ -1221,7 +1228,7 @@ fn classifyMediaPresence(io: Io, dump: Io.Dir, rec: *IgRecord, retain: std.mem.A
 
         if (hasSymlinkComponent(io, dump, uri)) {
             m.present = false;
-            m.theme_rel = "";
+            m.asset_ref = "";
             rec.conversion = ConversionClass.worse(rec.conversion, .human_review);
             var symlink_notes: std.ArrayList([]const u8) = .empty;
             try symlink_notes.appendSlice(retain, rec.notes);
@@ -1272,8 +1279,8 @@ fn validatedMediaExtension(allocator: std.mem.Allocator, source_uri: []const u8)
     return null;
 }
 
-fn isVideoThemeAsset(theme_rel: []const u8) bool {
-    return std.mem.endsWith(u8, theme_rel, ".mp4") or std.mem.endsWith(u8, theme_rel, ".mov");
+fn isVideoMediaAsset(asset_ref: []const u8) bool {
+    return std.mem.endsWith(u8, asset_ref, ".mp4") or std.mem.endsWith(u8, asset_ref, ".mov");
 }
 
 /// A destination must never accidentally become a copied Meta basename. This
@@ -1316,7 +1323,7 @@ fn assignMediaDestinations(retain: std.mem.Allocator, records: []IgRecord) !void
             const ext = (try validatedMediaExtension(retain, m.uri)) orelse {
                 m.present = false;
                 m.destination_rejected = true;
-                m.theme_rel = "";
+                m.asset_ref = "";
                 rec.conversion = ConversionClass.worse(rec.conversion, .human_review);
                 try appendMediaReviewNote(retain, rec, "unsupported or unsafe media extension; not copied");
                 continue;
@@ -1327,16 +1334,16 @@ fn assignMediaDestinations(retain: std.mem.Allocator, records: []IgRecord) !void
             }
             var destination = try std.fmt.allocPrint(
                 retain,
-                "assets/media/{s}-{d:0>2}.{s}",
-                .{ rec.entity_id, media_index + 1, ext },
+                "{s}.assets/{s}-{d:0>2}.{s}",
+                .{ std.fs.path.basename(rec.entity_id), std.fs.path.basename(rec.entity_id), media_index + 1, ext },
             );
             var collision: usize = 2;
             while (used.contains(destination)) {
                 const previous = destination;
                 destination = try std.fmt.allocPrint(
                     retain,
-                    "assets/media/{s}-{d:0>2}-{d}.{s}",
-                    .{ rec.entity_id, media_index + 1, collision, ext },
+                    "{s}.assets/{s}-{d:0>2}-{d}.{s}",
+                    .{ std.fs.path.basename(rec.entity_id), std.fs.path.basename(rec.entity_id), media_index + 1, collision, ext },
                 );
                 retain.free(previous);
                 collision += 1;
@@ -1344,13 +1351,41 @@ fn assignMediaDestinations(retain: std.mem.Allocator, records: []IgRecord) !void
             if (hasOpaqueMetaBasename(destination)) {
                 m.present = false;
                 m.destination_rejected = true;
-                m.theme_rel = "";
+                m.asset_ref = "";
                 rec.conversion = ConversionClass.worse(rec.conversion, .human_review);
                 try appendMediaReviewNote(retain, rec, "opaque Meta-style generated media basename rejected");
                 continue;
             }
             try used.put(retain, destination, {});
-            m.theme_rel = destination;
+            m.asset_ref = destination;
+        }
+    }
+}
+
+fn ownerAssetPath(allocator: std.mem.Allocator, rec: IgRecord, asset_ref: []const u8) ![]u8 {
+    const marker = ".assets/";
+    const at = std.mem.indexOf(u8, asset_ref, marker) orelse return error.InvalidAssetReference;
+    const within = asset_ref[at + marker.len ..];
+    return try std.fmt.allocPrint(allocator, "content/{s}.assets/{s}", .{ rec.entity_id, within });
+}
+
+/// The archive trunk is itself a referencing page. Feed-cover bytes therefore
+/// get a second deterministic copy below `content/instagram.assets/`; post
+/// media never lives under the generated theme.
+fn assignTrunkAssetDestinations(retain: std.mem.Allocator, records: []IgRecord) !void {
+    for (records) |*rec| {
+        for (rec.media) |*m| {
+            if (!m.present or isVideoMediaAsset(m.asset_ref) or m.asset_ref.len == 0) continue;
+            const filename = std.fs.path.basename(m.asset_ref);
+            const entity_rest = if (std.mem.startsWith(u8, rec.entity_id, "instagram/")) rec.entity_id["instagram/".len..] else rec.entity_id;
+            const entity_dir = std.fs.path.dirname(entity_rest) orelse "";
+            const within = if (entity_dir.len == 0)
+                try retain.dupe(u8, filename)
+            else
+                try std.fmt.allocPrint(retain, "{s}/{s}", .{ entity_dir, filename });
+            m.trunk_asset_ref = try std.fmt.allocPrint(retain, "instagram.assets/{s}", .{within});
+            m.trunk_asset_path = try std.fmt.allocPrint(retain, "content/instagram.assets/{s}", .{within});
+            break;
         }
     }
 }
@@ -1449,17 +1484,16 @@ fn writeRecordMarkdown(allocator: std.mem.Allocator, rec: IgRecord, tag_pages: [
     } else {
         var present_images: usize = 0;
         for (rec.media) |m| {
-            if (m.present and !isVideoThemeAsset(m.theme_rel)) present_images += 1;
+            if (m.present and !isVideoMediaAsset(m.asset_ref)) present_images += 1;
         }
         if (present_images > 1) try body.appendSlice(allocator, "<div class=\"instagram-gallery\">\n");
         for (rec.media) |m| {
             if (!m.present) continue;
-            const href = try relativePublishedHref(allocator, rec.entity_id, m.theme_rel);
-            defer allocator.free(href);
+            const href = m.asset_ref;
             const alt_source = if (m.title.len > 0) m.title else if (display_title.len > 0) display_title else kindFallbackSlug(rec.kind);
             const alt = try escapeHtmlAttr(allocator, alt_source);
             defer allocator.free(alt);
-            if (isVideoThemeAsset(m.theme_rel)) {
+            if (isVideoMediaAsset(m.asset_ref)) {
                 const html_href = try escapeHtmlAttr(allocator, href);
                 defer allocator.free(html_href);
                 try body.print(allocator, "<video class=\"instagram-video\" controls preload=\"metadata\" src=\"{s}\">\n  <a href=\"{s}\">Download the video</a>\n</video>\n\n", .{ html_href, html_href });
@@ -1468,13 +1502,9 @@ fn writeRecordMarkdown(allocator: std.mem.Allocator, rec: IgRecord, tag_pages: [
                 defer allocator.free(html_href);
                 try body.print(allocator, "  <figure class=\"instagram-gallery__item\"><img src=\"{s}\" alt=\"{s}\"></figure>\n", .{ html_href, alt });
             } else {
-                // Markdown image destinations are intentionally restricted to
-                // a page-local `.assets/` directory by product Boris. Theme
-                // assets are public site paths, so use the same escaped raw
-                // HTML shape as galleries and video to retain this link.
-                const html_href = try escapeHtmlAttr(allocator, href);
-                defer allocator.free(html_href);
-                try body.print(allocator, "<img src=\"{s}\" alt=\"{s}\">\n\n", .{ html_href, alt });
+                const md_alt = try escapeMdLinkLabel(allocator, alt_source);
+                defer allocator.free(md_alt);
+                try body.print(allocator, "![{s}]({s})\n\n", .{ md_alt, href });
             }
         }
         if (present_images > 1) try body.appendSlice(allocator, "</div>\n\n");
@@ -1512,7 +1542,7 @@ fn writeRecordMarkdown(allocator: std.mem.Allocator, rec: IgRecord, tag_pages: [
     try body.appendSlice(allocator, "media:\n");
     for (rec.media) |m| {
         try body.print(allocator, "  - uri: {s}\n", .{m.uri});
-        try body.print(allocator, "    theme: {s}\n", .{m.theme_rel});
+        try body.print(allocator, "    asset: {s}\n", .{m.asset_ref});
         try body.print(allocator, "    present: {s}\n", .{if (m.present) "true" else "false"});
     }
     if (rec.notes.len > 0) {
@@ -1731,9 +1761,8 @@ fn writeTrunkMarkdown(allocator: std.mem.Allocator, records: []const IgRecord, t
         const date = try formatHumanUtc(allocator, r.creation_timestamp);
         defer allocator.free(date);
         try body.print(allocator, "<article class=\"instagram-feed__item\"><p class=\"instagram-feed__meta\">{s} · {s}</p><h2><a href=\"{s}\">{s}</a></h2>", .{ date, r.kind.name(), href, label });
-        for (r.media) |media| if (media.present and !isVideoThemeAsset(media.theme_rel)) {
-            const asset = try relativePublishedHref(allocator, "instagram", media.theme_rel);
-            defer allocator.free(asset);
+        for (r.media) |media| if (media.present and !isVideoMediaAsset(media.asset_ref) and media.trunk_asset_ref.len > 0) {
+            const asset = media.trunk_asset_ref;
             const alt = try escapeHtmlAttr(allocator, if (media.title.len > 0) media.title else label);
             defer allocator.free(alt);
             try body.print(allocator, "<a href=\"{s}\"><img src=\"{s}\" alt=\"{s}\"></a>", .{ href, asset, alt });
@@ -1792,6 +1821,10 @@ fn writeThemeShell(io: Io, out_root: Io.Dir) !void {
         \\header,footer{max-width:72rem;margin:0 auto 1rem;color:#5c5470}
         \\
     );
+}
+
+fn jsonEscapeOrNull(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8) !void {
+    if (s.len == 0) try buf.appendSlice(gpa, "null") else try jsonEscapeAppend(buf, gpa, s);
 }
 
 fn emitReportJson(gpa: std.mem.Allocator, report: Report) ![]u8 {
@@ -1860,8 +1893,14 @@ fn emitReportJson(gpa: std.mem.Allocator, report: Report) ![]u8 {
         try jsonEscapeAppend(&buf, gpa, m.entity_id);
         try buf.appendSlice(gpa, ", \"source_uri\": ");
         try jsonEscapeAppend(&buf, gpa, m.source_uri);
-        try buf.appendSlice(gpa, ", \"theme_asset\": ");
-        try jsonEscapeAppend(&buf, gpa, m.theme_asset);
+        try buf.appendSlice(gpa, ", \"content_asset\": ");
+        try jsonEscapeOrNull(&buf, gpa, m.content_asset);
+        try buf.appendSlice(gpa, ", \"reference\": ");
+        try jsonEscapeOrNull(&buf, gpa, m.reference);
+        try buf.appendSlice(gpa, ", \"trunk_asset\": ");
+        try jsonEscapeOrNull(&buf, gpa, m.trunk_asset);
+        try buf.appendSlice(gpa, ", \"trunk_reference\": ");
+        try jsonEscapeOrNull(&buf, gpa, m.trunk_reference);
         try buf.appendSlice(gpa, ", \"status\": ");
         try jsonEscapeAppend(&buf, gpa, m.status);
         try buf.appendSlice(gpa, ", \"kind\": ");
@@ -1944,21 +1983,27 @@ fn emitReportMd(gpa: std.mem.Allocator, report: Report) ![]u8 {
         }
         try buf.append(gpa, '\n');
     }
-    try buf.appendSlice(gpa, "---\n\nMachine-readable twin: `report.json`.\nMedia enrichment manifest: `media_manifest.json`.\nGenerated Markdown under `content/`; assets under `theme/assets/`.\n");
+    try buf.appendSlice(gpa, "---\n\nMachine-readable twin: `report.json`.\nMedia enrichment manifest: `media_manifest.json`.\nGenerated Markdown and page-owned media under `content/`; the theme owns only layout/CSS assets.\n");
     return try buf.toOwnedSlice(gpa);
 }
 
 fn emitMediaManifestJson(gpa: std.mem.Allocator, entries: []const MediaManifestEntry) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(gpa);
-    try buf.appendSlice(gpa, "{\n  \"format\": \"boris-instagram-media-manifest\",\n  \"schema_version\": 1,\n  \"note\": \"Clean provenance for a later enrichment pass (OCR/image analysis not performed).\",\n  \"entries\": [\n");
+    try buf.appendSlice(gpa, "{\n  \"format\": \"boris-instagram-media-manifest\",\n  \"schema_version\": 2,\n  \"policy\": \"Record media bytes are copied page-local under the owning record; archive-trunk feed covers are deterministic second copies. Theme media is not used for post content. Media files present in the dump but not referenced by a record are outside the export-record inventory and are not copied. No network fetch; inputs never modified.\",\n  \"note\": \"Clean provenance for a later enrichment pass (OCR/image analysis not performed).\",\n  \"entries\": [\n");
     for (entries, 0..) |m, idx| {
         try buf.appendSlice(gpa, "    {\"entity_id\": ");
         try jsonEscapeAppend(&buf, gpa, m.entity_id);
         try buf.appendSlice(gpa, ", \"source_uri\": ");
         try jsonEscapeAppend(&buf, gpa, m.source_uri);
-        try buf.appendSlice(gpa, ", \"theme_asset\": ");
-        try jsonEscapeAppend(&buf, gpa, m.theme_asset);
+        try buf.appendSlice(gpa, ", \"content_asset\": ");
+        try jsonEscapeOrNull(&buf, gpa, m.content_asset);
+        try buf.appendSlice(gpa, ", \"reference\": ");
+        try jsonEscapeOrNull(&buf, gpa, m.reference);
+        try buf.appendSlice(gpa, ", \"trunk_asset\": ");
+        try jsonEscapeOrNull(&buf, gpa, m.trunk_asset);
+        try buf.appendSlice(gpa, ", \"trunk_reference\": ");
+        try jsonEscapeOrNull(&buf, gpa, m.trunk_reference);
         try buf.appendSlice(gpa, ", \"status\": ");
         try jsonEscapeAppend(&buf, gpa, m.status);
         try buf.appendSlice(gpa, ", \"kind\": ");
@@ -2064,6 +2109,7 @@ pub fn run(io: Io, gpa: std.mem.Allocator, opts: RunOptions) !void {
         try classifyMediaPresence(io, dump, rec, retain);
     }
     try assignMediaDestinations(retain, records.items);
+    try assignTrunkAssetDestinations(retain, records.items);
 
     // Sort records for deterministic output: timestamp asc, entity_id
     std.mem.sort(IgRecord, records.items, {}, struct {
@@ -2099,13 +2145,13 @@ pub fn run(io: Io, gpa: std.mem.Allocator, opts: RunOptions) !void {
     for (records.items) |*rec| {
         for (rec.media) |*m| {
             var status: []const u8 = if (m.destination_rejected) "skipped" else if (m.present) "present" else "missing";
-            if (m.present and isVideoThemeAsset(m.theme_rel)) {
+            if (m.present and isVideoMediaAsset(m.asset_ref)) {
                 status = "video";
             }
-            if (m.present and m.theme_rel.len > 0) {
-                // theme path is assets/media/... — strip "assets/" for write under theme/
-                const under_theme = m.theme_rel; // assets/...
-                copyFileRel(io, dump, m.uri, out_root, try std.fmt.allocPrint(retain, "theme/{s}", .{under_theme})) catch {
+            var owner_path: []const u8 = "";
+            if (m.present and m.asset_ref.len > 0) {
+                owner_path = try ownerAssetPath(retain, rec.*, m.asset_ref);
+                copyFileRel(io, dump, m.uri, out_root, owner_path) catch {
                     status = "missing";
                     m.present = false;
                     rec.conversion = ConversionClass.worse(rec.conversion, .human_review);
@@ -2115,10 +2161,23 @@ pub fn run(io: Io, gpa: std.mem.Allocator, opts: RunOptions) !void {
                     rec.notes = try notes.toOwnedSlice(retain);
                 };
             }
+            if (m.present and m.trunk_asset_path.len > 0) {
+                copyFileRel(io, dump, m.uri, out_root, m.trunk_asset_path) catch {
+                    rec.conversion = ConversionClass.worse(rec.conversion, .human_review);
+                    var notes: std.ArrayList([]const u8) = .empty;
+                    try notes.appendSlice(retain, rec.notes);
+                    try notes.append(retain, try std.fmt.allocPrint(retain, "archive trunk media copy failed: {s}", .{m.uri}));
+                    rec.notes = try notes.toOwnedSlice(retain);
+                    m.trunk_asset_ref = "";
+                };
+            }
             const entry: MediaManifestEntry = .{
                 .entity_id = rec.entity_id,
                 .source_uri = m.uri,
-                .theme_asset = m.theme_rel,
+                .content_asset = owner_path,
+                .reference = m.asset_ref,
+                .trunk_asset = m.trunk_asset_path,
+                .trunk_reference = m.trunk_asset_ref,
                 .status = try retain.dupe(u8, status),
                 .kind = rec.kind.name(),
                 .creation_timestamp = m.creation_timestamp orelse rec.creation_timestamp,
@@ -2152,8 +2211,8 @@ pub fn run(io: Io, gpa: std.mem.Allocator, opts: RunOptions) !void {
 
         const iso = try formatIsoTimestamp(retain, rec.creation_timestamp);
         var cover_asset: []const u8 = "";
-        for (rec.media) |media| if (media.present and !isVideoThemeAsset(media.theme_rel)) {
-            cover_asset = media.theme_rel;
+        for (rec.media) |media| if (media.present and !isVideoMediaAsset(media.asset_ref)) {
+            cover_asset = media.asset_ref;
             break;
         };
         const pr: PageRecord = .{
@@ -2227,7 +2286,7 @@ pub fn run(io: Io, gpa: std.mem.Allocator, opts: RunOptions) !void {
     const man = try emitMediaManifestJson(gpa, media_manifest.items);
     defer gpa.free(man);
     try writeBytes(io, out_root, "media_manifest.json", man);
-    try writeBytes(io, out_root, output_owner_marker, "format=boris-instagram-migration-lab\nschema_version=2\n");
+    try writeBytes(io, out_root, output_owner_marker, "format=boris-instagram-migration-lab\nschema_version=3\n");
     // POSIX allows the directory rename while this descriptor is open; all
     // writes above are complete, so a failed commit leaves the old tree intact.
     try publishOwnedStage(io, opts.out_dir, stage_path, backup_path);
@@ -2397,17 +2456,17 @@ test "human media destinations use record ids, source order, and safe extensions
     };
     try assignMediaDestinations(gpa, &records);
     defer {
-        for (carousel) |m| gpa.free(m.theme_rel);
-        for (captionless) |m| gpa.free(m.theme_rel);
-        for (undated) |m| gpa.free(m.theme_rel);
+        for (carousel) |m| gpa.free(m.asset_ref);
+        for (captionless) |m| gpa.free(m.asset_ref);
+        for (undated) |m| gpa.free(m.asset_ref);
     }
-    try std.testing.expectEqualStrings("assets/media/instagram/posts/2024/11/2024-11-19-human-post-slug-01.jpg", carousel[0].theme_rel);
-    try std.testing.expectEqualStrings("assets/media/instagram/posts/2024/11/2024-11-19-human-post-slug-02.png", carousel[1].theme_rel);
-    try std.testing.expectEqualStrings("assets/media/instagram/posts/2024/11/2024-11-19-human-post-slug-03.mp4", carousel[2].theme_rel);
-    try std.testing.expectEqualStrings("assets/media/instagram/posts/2024/01/2024-01-15-photo-post-01.jpg", captionless[0].theme_rel);
-    try std.testing.expectEqualStrings("assets/media/instagram/reels/undated/reel-01.mov", undated[0].theme_rel);
-    try std.testing.expect(isVideoThemeAsset(carousel[2].theme_rel));
-    try std.testing.expect(!hasOpaqueMetaBasename(carousel[0].theme_rel));
+    try std.testing.expectEqualStrings("2024-11-19-human-post-slug.assets/2024-11-19-human-post-slug-01.jpg", carousel[0].asset_ref);
+    try std.testing.expectEqualStrings("2024-11-19-human-post-slug.assets/2024-11-19-human-post-slug-02.png", carousel[1].asset_ref);
+    try std.testing.expectEqualStrings("2024-11-19-human-post-slug.assets/2024-11-19-human-post-slug-03.mp4", carousel[2].asset_ref);
+    try std.testing.expectEqualStrings("2024-01-15-photo-post.assets/2024-01-15-photo-post-01.jpg", captionless[0].asset_ref);
+    try std.testing.expectEqualStrings("reel.assets/reel-01.mov", undated[0].asset_ref);
+    try std.testing.expect(isVideoMediaAsset(carousel[2].asset_ref));
+    try std.testing.expect(!hasOpaqueMetaBasename(carousel[0].asset_ref));
     try std.testing.expect(hasOpaqueMetaBasename("assets/media/118274741_241841870327375_6450238268085367473_n_17890506610615222.jpg"));
 }
 
@@ -2420,10 +2479,10 @@ test "media destination collision adds a deterministic counter" {
         .{ .kind = .post, .source_json_path = "b.json", .source_index = 0, .title = "", .creation_timestamp = null, .encoding_repaired = false, .encoding_suspect = false, .media = &second_media, .entity_id = "instagram/posts/undated/photo-post", .id_strategy = "test", .conversion = .exact, .notes = &.{}, .output_path = "" },
     };
     try assignMediaDestinations(gpa, &records);
-    defer gpa.free(first_media[0].theme_rel);
-    defer gpa.free(second_media[0].theme_rel);
-    try std.testing.expectEqualStrings("assets/media/instagram/posts/undated/photo-post-01.jpg", first_media[0].theme_rel);
-    try std.testing.expectEqualStrings("assets/media/instagram/posts/undated/photo-post-01-2.jpg", second_media[0].theme_rel);
+    defer gpa.free(first_media[0].asset_ref);
+    defer gpa.free(second_media[0].asset_ref);
+    try std.testing.expectEqualStrings("photo-post.assets/photo-post-01.jpg", first_media[0].asset_ref);
+    try std.testing.expectEqualStrings("photo-post.assets/photo-post-01-2.jpg", second_media[0].asset_ref);
 }
 
 test "repairMetaEscapedUtf8 flags residue instead of claiming clean utf-8" {
@@ -2526,7 +2585,7 @@ test "fixture: hostile instagram dump cannot escape dump or output root" {
     try std.testing.expect(!pathExists(io, out_root, "ESCAPED.txt"));
 
     // The benign control record still converts — the guard is not over-broad.
-    try std.testing.expect(pathExists(io, out_root, "theme/assets/media/instagram/posts/2024/01/2024-01-10-benign-control-post-01.jpg"));
+    try std.testing.expect(pathExists(io, out_root, "content/instagram/posts/2024/01/2024-01-10-benign-control-post.assets/2024-01-10-benign-control-post-01.jpg"));
 
     // A hostile caption is emitted as escaped text, never a live HTML/script
     // node or a code-fenced compiler receipt.
@@ -2601,7 +2660,7 @@ test "fixture: instagram mode end-to-end + determinism + source immutability" {
     defer gpa.free(css);
     const source_photo = try readFileAlloc(io, dump_dir, "media/posts/202401/photo_1111111111111111111.jpg", gpa);
     defer gpa.free(source_photo);
-    const photo_path = "theme/assets/media/instagram/posts/2024/01/2024-01-01-simple-photo-post-with-drawmeanelephant-01.jpg";
+    const photo_path = "content/instagram/posts/2024/01/2024-01-01-simple-photo-post-with-drawmeanelephant.assets/2024-01-01-simple-photo-post-with-drawmeanelephant-01.jpg";
     const photo = try readFileAlloc(io, a_root, photo_path, gpa);
     defer gpa.free(photo);
     try std.testing.expectEqualSlices(u8, source_photo, photo);
@@ -2610,24 +2669,25 @@ test "fixture: instagram mode end-to-end + determinism + source immutability" {
     defer gpa.free(photo_b);
     try std.testing.expectEqualSlices(u8, source_photo, photo_b);
     try std.testing.expect(!pathExists(io, a_root, "theme/assets/media/posts/202401/photo_1111111111111111111.jpg"));
-    try std.testing.expect(pathExists(io, a_root, "theme/assets/media/instagram/posts/2024/01/2024-01-02-carousel-two-frames-caf-01.jpg"));
-    try std.testing.expect(pathExists(io, a_root, "theme/assets/media/instagram/posts/2024/01/2024-01-02-carousel-two-frames-caf-02.jpg"));
-    try std.testing.expect(pathExists(io, a_root, "theme/assets/media/instagram/posts/2024/01/2024-01-03-video-post-no-ocr-01.mp4"));
+    try std.testing.expect(pathExists(io, a_root, "content/instagram/posts/2024/01/2024-01-02-carousel-two-frames-caf.assets/2024-01-02-carousel-two-frames-caf-01.jpg"));
+    try std.testing.expect(pathExists(io, a_root, "content/instagram/posts/2024/01/2024-01-02-carousel-two-frames-caf.assets/2024-01-02-carousel-two-frames-caf-02.jpg"));
+    try std.testing.expect(pathExists(io, a_root, "content/instagram/posts/2024/01/2024-01-03-video-post-no-ocr.assets/2024-01-03-video-post-no-ocr-01.mp4"));
+    try std.testing.expect(!pathExists(io, a_root, "theme/assets/media"));
 
     const simple_page = try readFileAlloc(io, a_root, "content/instagram/posts/2024/01/2024-01-01-simple-photo-post-with-drawmeanelephant.md", gpa);
     defer gpa.free(simple_page);
     try std.testing.expect(std.mem.indexOf(u8, simple_page, "2024-01-01-simple-photo-post-with-drawmeanelephant-01.jpg") != null);
     try std.testing.expect(std.mem.indexOf(u8, simple_page, "uri: media/posts/202401/photo_1111111111111111111.jpg") != null);
-    try std.testing.expect(std.mem.indexOf(u8, simple_page, "theme: assets/media/instagram/posts/2024/01/2024-01-01-simple-photo-post-with-drawmeanelephant-01.jpg") != null);
+    try std.testing.expect(std.mem.indexOf(u8, simple_page, "asset: 2024-01-01-simple-photo-post-with-drawmeanelephant.assets/2024-01-01-simple-photo-post-with-drawmeanelephant-01.jpg") != null);
     try std.testing.expect(std.mem.indexOf(u8, simple_page, "assets/media/posts/202401/photo_1111111111111111111.jpg") == null);
 
     // The hub is a separate renderer path; its thumbnail must use the copied
     // public theme asset rather than the export tree.
-    try std.testing.expect(std.mem.indexOf(u8, trunk, "assets/media/instagram/posts/2024/01/2024-01-01-simple-photo-post-with-drawmeanelephant-01.jpg") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trunk, "instagram.assets/posts/2024/01/2024-01-01-simple-photo-post-with-drawmeanelephant-01.jpg") != null);
     try std.testing.expect(std.mem.indexOf(u8, trunk, "assets/media/posts/202401/photo_1111111111111111111.jpg") == null);
     try std.testing.expect(std.mem.indexOf(u8, ma, "\"source_uri\": \"media/posts/202401/photo_1111111111111111111.jpg\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ma, "\"theme_asset\": \"assets/media/instagram/posts/2024/01/2024-01-01-simple-photo-post-with-drawmeanelephant-01.jpg\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ma, "\"theme_asset\": \"assets/media/posts/") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ma, "\"content_asset\": \"content/instagram/posts/2024/01/2024-01-01-simple-photo-post-with-drawmeanelephant.assets/2024-01-01-simple-photo-post-with-drawmeanelephant-01.jpg\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ma, "\"content_asset\": \"assets/media/posts/") == null);
 
     const video_page = try readFileAlloc(io, a_root, "content/instagram/posts/2024/01/2024-01-03-video-post-no-ocr.md", gpa);
     defer gpa.free(video_page);
@@ -2658,8 +2718,8 @@ test "fixture: staged rerun removes obsolete renamed media" {
         \\[{"title":"Old carousel title","creation_timestamp":1704067200,"media":[{"uri":"media/posts/first.jpg"},{"uri":"media/posts/second.jpg"}]}]
     });
     try run(io, gpa, .{ .dump_dir = dump, .out_dir = out, .quiet = true });
-    const old_first = "theme/assets/media/instagram/posts/2024/01/2024-01-01-old-carousel-title-01.jpg";
-    const old_second = "theme/assets/media/instagram/posts/2024/01/2024-01-01-old-carousel-title-02.jpg";
+    const old_first = "content/instagram/posts/2024/01/2024-01-01-old-carousel-title.assets/2024-01-01-old-carousel-title-01.jpg";
+    const old_second = "content/instagram/posts/2024/01/2024-01-01-old-carousel-title.assets/2024-01-01-old-carousel-title-02.jpg";
     {
         var root = try Io.Dir.cwd().openDir(io, out, .{});
         defer root.close(io);
@@ -2673,7 +2733,7 @@ test "fixture: staged rerun removes obsolete renamed media" {
         \\[{"title":"New single title","creation_timestamp":1704067200,"media":[{"uri":"media/posts/first.jpg"}]}]
     });
     try run(io, gpa, .{ .dump_dir = dump, .out_dir = out, .quiet = true });
-    const new_first = "theme/assets/media/instagram/posts/2024/01/2024-01-01-new-single-title-01.jpg";
+    const new_first = "content/instagram/posts/2024/01/2024-01-01-new-single-title.assets/2024-01-01-new-single-title-01.jpg";
     {
         var root = try Io.Dir.cwd().openDir(io, out, .{});
         defer root.close(io);

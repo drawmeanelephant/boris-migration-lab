@@ -34,6 +34,7 @@
         "filed.zig",
         "filed_scan.zig",
         "asset_filename.zig",
+        "page_assets.zig",
         "theme_archaeology.zig",
         "theme_materialize.zig",
         "wordpress_theme.zig",
