@@ -171,25 +171,7 @@ pub fn stripNotionPageId(stem: []const u8) struct { title: []const u8, page_id: 
 // ---------------------------------------------------------------------------
 
 pub fn normalizeRelPathAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    var i: usize = 0;
-    if (i + 1 < path.len and path[i] == '.' and (path[i + 1] == '/' or path[i + 1] == '\\')) i += 2;
-    var need_slash = false;
-    while (i < path.len) {
-        while (i < path.len and (path[i] == '/' or path[i] == '\\')) : (i += 1) {}
-        if (i >= path.len) break;
-        const start = i;
-        while (i < path.len and path[i] != '/' and path[i] != '\\') : (i += 1) {}
-        const seg = path[start..i];
-        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
-        if (std.mem.eql(u8, seg, "..")) return error.IllegalSegment;
-        if (need_slash) try out.append(allocator, '/');
-        try out.appendSlice(allocator, seg);
-        need_slash = true;
-    }
-    if (out.items.len == 0) return error.EmptyPath;
-    return try out.toOwnedSlice(allocator);
+    return try page_assets.normalizeInRoot(allocator, "", path);
 }
 
 /// Map export-relative page path to a Boris entity id (ids stripped, sanitized).
@@ -326,43 +308,15 @@ pub fn relativeLink(allocator: std.mem.Allocator, from_file: []const u8, to_file
     return try out.toOwnedSlice(allocator);
 }
 
-/// Percent-decode a URL path (Notion exports often encode spaces as %20).
-pub fn percentDecodeAlloc(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    var i: usize = 0;
-    while (i < s.len) {
-        if (s[i] == '%' and i + 2 < s.len and isHexChar(s[i + 1]) and isHexChar(s[i + 2])) {
-            const hi = hexVal(s[i + 1]);
-            const lo = hexVal(s[i + 2]);
-            try out.append(allocator, (hi << 4) | lo);
-            i += 3;
-        } else if (s[i] == '+') {
-            try out.append(allocator, ' ');
-            i += 1;
-        } else {
-            try out.append(allocator, s[i]);
-            i += 1;
-        }
-    }
-    return try out.toOwnedSlice(allocator);
-}
-
-fn hexVal(c: u8) u8 {
-    if (c >= '0' and c <= '9') return c - '0';
-    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
-    return 0;
-}
-
 /// Join dir + relative target without leaving the export root (.. rejected).
 pub fn resolveRelativePath(allocator: std.mem.Allocator, from_file: []const u8, target: []const u8) ![]u8 {
-    const t = trimSpace(target);
-    if (t.len == 0) return error.EmptyPath;
-    // Absolute-looking export path (no leading / expected for Notion; treat as root-rel)
-    if (t[0] == '/') {
-        return try normalizeRelPathAlloc(allocator, t[1..]);
-    }
+    // Scanner forms remove incidental syntax whitespace before this point;
+    // remaining whitespace inside quoted/angle destinations is filename data.
+    const t = target;
+    // Validate the user-supplied target before joining it to the page
+    // directory. Otherwise a drive prefix or Windows separator could become a
+    // harmless-looking nested segment and later resolve inside the export.
+    try page_assets.validateLocalReferenceTarget(t);
     const from_dir = dirNameOf(from_file);
     if (from_dir.len == 0) {
         return try normalizeRelPathAlloc(allocator, t);
@@ -660,115 +614,36 @@ pub const MdLinkHit = struct {
     start: usize,
     end: usize,
     in_fence: bool,
+    protection: page_assets.MarkdownProtection,
 };
 
-fn scanFenceMap(body: []const u8, allocator: std.mem.Allocator) ![]bool {
-    const map = try allocator.alloc(bool, body.len);
-    @memset(map, false);
-    var i: usize = 0;
-    var in_fence = false;
-    while (i < body.len) {
-        if (i + 2 < body.len and body[i] == '`' and body[i + 1] == '`' and body[i + 2] == '`') {
-            in_fence = !in_fence;
-            map[i] = in_fence;
-            map[i + 1] = in_fence;
-            map[i + 2] = in_fence;
-            i += 3;
-            continue;
-        }
-        map[i] = in_fence;
-        i += 1;
-    }
-    return map;
-}
-
-pub fn isExternalOrSpecialTarget(target: []const u8) bool {
-    const t = trimSpace(target);
-    if (t.len == 0) return true;
-    if (t[0] == '#') return true;
-    if (std.mem.startsWith(u8, t, "http://") or std.mem.startsWith(u8, t, "https://") or
-        std.mem.startsWith(u8, t, "mailto:") or std.mem.startsWith(u8, t, "data:") or
-        std.mem.startsWith(u8, t, "tel:"))
-        return true;
-    return false;
-}
-
 pub fn scanMarkdownLinks(allocator: std.mem.Allocator, body: []const u8) ![]MdLinkHit {
-    const fence = try scanFenceMap(body, allocator);
-    defer allocator.free(fence);
+    const scanned = try page_assets.scanMarkdownReferences(allocator, body, .{
+        .include_markdown_inline_links = true,
+        .include_markdown_inline_images = true,
+        .include_reference_definitions = false,
+        .include_html_img = false,
+    });
+    defer allocator.free(scanned);
 
     var hits: std.ArrayList(MdLinkHit) = .empty;
     errdefer hits.deinit(allocator);
-
-    var i: usize = 0;
-    while (i < body.len) {
-        const is_image = i + 1 < body.len and body[i] == '!' and body[i + 1] == '[';
-        const is_link = body[i] == '[';
-        if (!is_image and !is_link) {
-            i += 1;
-            continue;
-        }
-        // avoid matching `![` twice as `[`
-        if (is_link and i > 0 and body[i - 1] == '!') {
-            i += 1;
-            continue;
-        }
-        const start = if (is_image) i else i;
-        const text_open = if (is_image) i + 2 else i + 1;
-        // find matching ]
-        var j = text_open;
-        var depth: usize = 1;
-        while (j < body.len and depth > 0) : (j += 1) {
-            if (body[j] == '[') depth += 1;
-            if (body[j] == ']') {
-                if (depth == 1) break;
-                depth -= 1;
-            }
-            if (body[j] == '\n') break;
-        }
-        if (j >= body.len or body[j] != ']') {
-            i = text_open;
-            continue;
-        }
-        const text = body[text_open..j];
-        if (j + 1 >= body.len or body[j + 1] != '(') {
-            i = j + 1;
-            continue;
-        }
-        const url_open = j + 2;
-        var k = url_open;
-        var paren_depth: usize = 1;
-        while (k < body.len and paren_depth > 0) : (k += 1) {
-            if (body[k] == '(') paren_depth += 1;
-            if (body[k] == ')') {
-                if (paren_depth == 1) break;
-                paren_depth -= 1;
-            }
-            if (body[k] == '\n') break;
-        }
-        if (k >= body.len or body[k] != ')') {
-            i = url_open;
-            continue;
-        }
-        var target = trimSpace(body[url_open..k]);
-        // strip optional title "..."
-        if (target.len >= 2 and target[0] == '<') {
-            if (std.mem.indexOfScalar(u8, target, '>')) |gt| {
-                target = target[1..gt];
-            }
-        } else if (std.mem.indexOfScalar(u8, target, ' ')) |sp| {
-            target = trimSpace(target[0..sp]);
-        }
-        const end = k + 1;
+    for (scanned) |hit| {
+        const is_image = switch (hit.kind) {
+            .markdown_inline_link => false,
+            .markdown_inline_image => true,
+            else => continue,
+        };
         try hits.append(allocator, .{
             .is_image = is_image,
-            .text = text,
-            .target = target,
-            .start = start,
-            .end = end,
-            .in_fence = fence[start],
+            .text = hit.text,
+            .target = hit.target,
+            .start = hit.start,
+            .end = hit.end,
+            // Historical field name: the shared scanner also marks inline code.
+            .in_fence = hit.protection != .active,
+            .protection = hit.protection,
         });
-        i = end;
     }
     return try hits.toOwnedSlice(allocator);
 }
@@ -964,12 +839,13 @@ const Index = struct {
         return n;
     }
 
-    fn resolveMedia(self: *const Index, target_path: []const u8) ResolveResult {
-        const t = trimSpace(target_path);
+    fn resolveMedia(self: *const Index, target_path: []const u8, allow_basename: bool) ResolveResult {
+        const t = target_path;
         if (t.len == 0) return .none;
         for (self.media) |*m| {
             if (std.mem.eql(u8, m.export_path, t)) return .{ .media = m };
         }
+        if (!allow_basename) return .none;
         const want = basenameOf(t);
         var matches: [64]*const MediaEntry = undefined;
         var n: usize = 0;
@@ -985,8 +861,9 @@ const Index = struct {
         return .none;
     }
 
-    fn collectAmbiguousMedia(self: *const Index, target_path: []const u8, buf: []*const MediaEntry) usize {
-        const t = trimSpace(target_path);
+    fn collectAmbiguousMedia(self: *const Index, target_path: []const u8, buf: []*const MediaEntry, allow_basename: bool) usize {
+        if (!allow_basename) return 0;
+        const t = target_path;
         const want = basenameOf(t);
         var n: usize = 0;
         for (self.media) |*m| {
@@ -1035,6 +912,178 @@ pub const LinkFinding = struct {
     note: []const u8 = "",
 };
 
+const MediaReferenceResolution = union(enum) {
+    media: *const MediaEntry,
+    ambiguous,
+    unresolved,
+    unsafe_reference,
+};
+
+fn exactMedia(index: *const Index, normalized_path: []const u8) ?*const MediaEntry {
+    for (index.media) |*m| {
+        if (std.mem.eql(u8, m.export_path, normalized_path)) return m;
+    }
+    return null;
+}
+
+/// Resolve a Markdown/HTML media reference as a filesystem-like Notion export
+/// link. Valid internal `..` segments are normalized; exact normalized
+/// in-root paths win before basename fallback. Traversal-shaped references
+/// never use basename fallback, so a root escape cannot accidentally adopt a
+/// same-basename in-export file.
+fn resolveMediaReferenceTarget(
+    retain: std.mem.Allocator,
+    index: *const Index,
+    page_export_path: []const u8,
+    target: []const u8,
+) !MediaReferenceResolution {
+    const t = target;
+    if (t.len == 0) return .unresolved;
+    const traversal_shaped = page_assets.isTraversalShapedTarget(t);
+    const normalized = resolveRelativePath(retain, page_export_path, t) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return .unsafe_reference,
+    };
+    if (exactMedia(index, normalized)) |m| return .{ .media = m };
+    if (traversal_shaped) return .unresolved;
+
+    var matches: [64]*const MediaEntry = undefined;
+    const n = index.collectAmbiguousMedia(normalized, &matches, true);
+    if (n == 1) return .{ .media = matches[0] };
+    if (n > 1) return .ambiguous;
+    return .unresolved;
+}
+
+fn appendLocalMediaFinding(
+    retain: std.mem.Allocator,
+    page_links: *std.ArrayList(LinkFinding),
+    page_export_path: []const u8,
+    raw: []const u8,
+    status: LinkStatus,
+    resolved_to: ?[]const u8,
+    note: []const u8,
+) !void {
+    try page_links.append(retain, .{
+        .source_path = page_export_path,
+        .raw = try retain.dupe(u8, raw),
+        .status = status,
+        .resolved_to = if (resolved_to) |r| try retain.dupe(u8, r) else null,
+        .note = note,
+    });
+}
+
+/// Copy and rewrite reference-style image definitions and HTML `<img src>`
+/// forms before the legacy inline-link pass. Inline Markdown links/images are
+/// deliberately left for that existing pass. Every local form either resolves
+/// and is rewritten or produces explicit link/human-review evidence.
+fn rewriteLocalMediaForms(
+    retain: std.mem.Allocator,
+    io: Io,
+    export_root: Io.Dir,
+    out_root: Io.Dir,
+    page_export_path: []const u8,
+    body: []const u8,
+    index: *const Index,
+    page_links: *std.ArrayList(LinkFinding),
+    referenced: *std.ArrayList([]const u8),
+    asset_planner: *page_assets.Planner,
+) !struct { []const u8, ConversionClass } {
+    const hits = try page_assets.scanLocalMediaReferences(retain, body, false, false);
+    if (hits.len == 0) return .{ try retain.dupe(u8, body), .exact };
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(retain);
+    var cursor: usize = 0;
+    var class: ConversionClass = .exact;
+
+    for (hits) |hit| {
+        if (hit.start < cursor or hit.target_start < hit.start or hit.target_end > hit.end) continue;
+        try out.appendSlice(retain, body[cursor..hit.start]);
+        cursor = hit.end;
+        const raw = body[hit.start..hit.end];
+        if (hit.protection != .active) {
+            try out.appendSlice(retain, raw);
+            if (hit.protection == .invalid_definition) {
+                class = ConversionClass.worse(class, .human_review);
+                try appendLocalMediaFinding(retain, page_links, page_export_path, raw, .unresolved, null, "invalid_reference_definition: unsupported or malformed definition left unchanged");
+            } else if (hit.protection == .duplicate_definition) {
+                class = ConversionClass.worse(class, .human_review);
+                try appendLocalMediaFinding(retain, page_links, page_export_path, raw, .unresolved, null, "duplicate_reference_definition: overridden later definition left unchanged");
+            } else if (hit.protection == .unsupported_container or hit.protection == .html_comment) {
+                class = ConversionClass.worse(class, .human_review);
+                try appendLocalMediaFinding(retain, page_links, page_export_path, raw, .unresolved, null, if (hit.protection == .html_comment) "html_comment: commented reference left unchanged" else "unsupported_container: container-context reference left unchanged");
+            } else if (hit.protection == .indented_code) {
+                try appendLocalMediaFinding(retain, page_links, page_export_path, raw, .skipped_fence, null, "inside indented code; left unchanged");
+            } else {
+                try appendLocalMediaFinding(retain, page_links, page_export_path, raw, .skipped_fence, null, "inside fenced or inline code; left unchanged");
+            }
+            continue;
+        }
+        const interpreted = switch (try page_assets.interpretLocalReference(retain, hit.target)) {
+            .external_or_special => {
+                try out.appendSlice(retain, raw);
+                try appendLocalMediaFinding(retain, page_links, page_export_path, raw, .external_skipped, null, "external or fragment target left unchanged");
+                continue;
+            },
+            .unsafe_reference => {
+                try out.appendSlice(retain, raw);
+                class = ConversionClass.worse(class, .human_review);
+                try appendLocalMediaFinding(retain, page_links, page_export_path, raw, .unresolved, null, "unsafe absolute, drive-prefixed, or Windows-separator media reference refused; left unchanged");
+                continue;
+            },
+            .unsupported_query_fragment => {
+                try out.appendSlice(retain, raw);
+                class = ConversionClass.worse(class, .human_review);
+                try appendLocalMediaFinding(retain, page_links, page_export_path, raw, .unresolved, null, "query or fragment in local media reference is unsupported; left unchanged");
+                continue;
+            },
+            .local => |ref| ref,
+        };
+
+        switch (try resolveMediaReferenceTarget(retain, index, page_export_path, interpreted.decoded)) {
+            .media => |mt| {
+                try referenced.append(retain, mt.export_path);
+                const rel_opt = try asset_planner.referenceAndCopy(io, export_root, out_root, mt.export_path, mt.within_seed);
+                if (rel_opt) |rel| {
+                    try out.appendSlice(retain, body[hit.start..hit.target_start]);
+                    try out.appendSlice(retain, rel);
+                    try out.appendSlice(retain, body[hit.target_end..hit.end]);
+                    class = ConversionClass.worse(class, .transformed);
+                    const copy = asset_planner.copyForSource(mt.export_path).?;
+                    try appendLocalMediaFinding(retain, page_links, page_export_path, raw, .resolved, copy.output_path, "local media reference rewritten to page-local asset");
+                } else {
+                    try out.appendSlice(retain, raw);
+                    class = ConversionClass.worse(class, .human_review);
+                    const copy = asset_planner.copyForSource(mt.export_path).?;
+                    const note = try std.fmt.allocPrint(retain, "page-local media copy rejected: {s}", .{copy.status});
+                    try appendLocalMediaFinding(retain, page_links, page_export_path, raw, .media_copy_rejected, null, note);
+                }
+            },
+            .ambiguous => {
+                try out.appendSlice(retain, raw);
+                class = ConversionClass.worse(class, .human_review);
+                try appendLocalMediaFinding(retain, page_links, page_export_path, raw, .ambiguous, null, "ambiguous local media target; left unchanged");
+            },
+            .unsafe_reference => {
+                try out.appendSlice(retain, raw);
+                class = ConversionClass.worse(class, .human_review);
+                try appendLocalMediaFinding(retain, page_links, page_export_path, raw, .unresolved, null, "unsafe absolute or root-escaping media reference refused; left unchanged");
+            },
+            .unresolved => {
+                try out.appendSlice(retain, raw);
+                class = ConversionClass.worse(class, .human_review);
+                const note = if (interpreted.traversal_shaped)
+                    "traversal-shaped local media target did not resolve exactly; basename fallback refused"
+                else
+                    "unresolved local media target; left unchanged";
+                try appendLocalMediaFinding(retain, page_links, page_export_path, raw, .unresolved, null, note);
+            },
+        }
+    }
+    try out.appendSlice(retain, body[cursor..]);
+    return .{ try out.toOwnedSlice(retain), class };
+}
+
 fn rewriteBody(
     retain: std.mem.Allocator,
     io: Io,
@@ -1051,10 +1100,12 @@ fn rewriteBody(
 ) !struct { []const u8, ConversionClass } {
     _ = page;
     _ = all_hazards;
-    var class: ConversionClass = .exact;
-    const hits = try scanMarkdownLinks(retain, body);
+    const pre = try rewriteLocalMediaForms(retain, io, export_root, out_root, page_export_path, body, index, page_links, referenced, asset_planner);
+    const pre_body = pre[0];
+    var class: ConversionClass = pre[1];
+    const hits = try scanMarkdownLinks(retain, pre_body);
     if (hits.len == 0) {
-        return .{ try retain.dupe(u8, body), class };
+        return .{ try retain.dupe(u8, pre_body), class };
     }
 
     // Process hits reverse so offsets stay valid when building output sequentially...
@@ -1065,37 +1116,79 @@ fn rewriteBody(
 
     for (hits) |hit| {
         if (hit.start < cursor) continue; // overlapping skip
-        try out.appendSlice(retain, body[cursor..hit.start]);
+        try out.appendSlice(retain, pre_body[cursor..hit.start]);
         cursor = hit.end;
 
-        const raw_full = body[hit.start..hit.end];
+        const raw_full = pre_body[hit.start..hit.end];
         if (hit.in_fence) {
             try out.appendSlice(retain, raw_full);
+            const unsupported_container = hit.protection == .unsupported_container or hit.protection == .html_comment;
+            if (unsupported_container) class = ConversionClass.worse(class, .human_review);
             try page_links.append(retain, .{
                 .source_path = page_export_path,
                 .raw = try retain.dupe(u8, raw_full),
-                .status = .skipped_fence,
-                .note = "inside fenced code; left unchanged",
+                .status = if (unsupported_container) .unresolved else .skipped_fence,
+                .note = if (unsupported_container)
+                    if (hit.protection == .html_comment) "html_comment: commented reference left unchanged" else "unsupported_container: container-context reference left unchanged"
+                else if (hit.protection == .indented_code)
+                    "inside indented code; left unchanged"
+                else
+                    "inside fenced or inline code; left unchanged",
             });
             continue;
         }
 
-        const decoded = try percentDecodeAlloc(retain, hit.target);
-        // retain owns decoded for the rest of the page
+        const interpreted = switch (try page_assets.interpretLocalReference(retain, hit.target)) {
+            .external_or_special => {
+                try out.appendSlice(retain, raw_full);
+                try page_links.append(retain, .{
+                    .source_path = page_export_path,
+                    .raw = try retain.dupe(u8, raw_full),
+                    .status = .external_skipped,
+                    .note = "external or fragment target left unchanged",
+                });
+                continue;
+            },
+            .unsafe_reference => {
+                try out.appendSlice(retain, raw_full);
+                class = ConversionClass.worse(class, .human_review);
+                try page_links.append(retain, .{
+                    .source_path = page_export_path,
+                    .raw = try retain.dupe(u8, raw_full),
+                    .status = .unresolved,
+                    .note = "unsafe absolute, drive-prefixed, or Windows-separator local reference refused; left raw",
+                });
+                continue;
+            },
+            .unsupported_query_fragment => {
+                try out.appendSlice(retain, raw_full);
+                class = ConversionClass.worse(class, .human_review);
+                try page_links.append(retain, .{
+                    .source_path = page_export_path,
+                    .raw = try retain.dupe(u8, raw_full),
+                    .status = .unresolved,
+                    .note = "query or fragment in local reference is unsupported; left raw",
+                });
+                continue;
+            },
+            .local => |ref| ref,
+        };
 
-        if (isExternalOrSpecialTarget(decoded)) {
+        // Resolve relative to current page path. Internal `..` is normalized,
+        // while root escapes and absolute-shaped input are refused explicitly.
+        const traversal_shaped = interpreted.traversal_shaped;
+        const resolved_path = resolveRelativePath(retain, page_export_path, interpreted.decoded) catch |err| {
+            if (err == error.OutOfMemory) return err;
             try out.appendSlice(retain, raw_full);
+            class = ConversionClass.worse(class, .human_review);
             try page_links.append(retain, .{
                 .source_path = page_export_path,
                 .raw = try retain.dupe(u8, raw_full),
-                .status = .external_skipped,
-                .note = "external or fragment target left unchanged",
+                .status = .unresolved,
+                .note = "unsafe absolute or root-escaping local reference refused; left raw",
             });
             continue;
-        }
-
-        // Resolve relative to current page path
-        const resolved_path = resolveRelativePath(retain, page_export_path, decoded) catch decoded;
+        };
 
         // Prefer page, then media
         const page_res = index.resolvePage(resolved_path);
@@ -1138,7 +1231,7 @@ fn rewriteBody(
             var matches: [64]*const PageEntry = undefined;
             const n = index.collectAmbiguousPages(resolved_path, &matches);
             // Also try basename-only target
-            const n2 = if (n <= 1) index.collectAmbiguousPages(decoded, &matches) else n;
+            const n2 = if (n <= 1) index.collectAmbiguousPages(interpreted.decoded, &matches) else n;
             const nn = if (n > 1) n else n2;
             if (nn > 1) {
                 try out.appendSlice(retain, raw_full);
@@ -1153,7 +1246,7 @@ fn rewriteBody(
             }
         }
 
-        const media_res = index.resolveMedia(resolved_path);
+        const media_res = index.resolveMedia(resolved_path, !traversal_shaped);
         if (media_res == .media) {
             const mt = media_res.media;
             try referenced.append(retain, mt.export_path);
@@ -1161,7 +1254,7 @@ fn rewriteBody(
             if (rel_opt == null) {
                 try out.appendSlice(retain, raw_full);
                 class = ConversionClass.worse(class, .human_review);
-                const copy = asset_planner.copies.items[asset_planner.copies.items.len - 1];
+                const copy = asset_planner.copyForSource(mt.export_path).?;
                 try page_links.append(retain, .{
                     .source_path = page_export_path,
                     .raw = try retain.dupe(u8, raw_full),
@@ -1185,7 +1278,7 @@ fn rewriteBody(
                 try out.append(retain, ')');
             }
             class = ConversionClass.worse(class, .transformed);
-            const copy = asset_planner.copies.items[asset_planner.copies.items.len - 1];
+            const copy = asset_planner.copyForSource(mt.export_path).?;
             try page_links.append(retain, .{
                 .source_path = page_export_path,
                 .raw = try retain.dupe(u8, raw_full),
@@ -1198,7 +1291,7 @@ fn rewriteBody(
 
         {
             var matches: [64]*const MediaEntry = undefined;
-            const n = index.collectAmbiguousMedia(resolved_path, &matches);
+            const n = index.collectAmbiguousMedia(resolved_path, &matches, !traversal_shaped);
             if (n > 1) {
                 try out.appendSlice(retain, raw_full);
                 class = ConversionClass.worse(class, .human_review);
@@ -1222,7 +1315,7 @@ fn rewriteBody(
             .note = "local target not found in export",
         });
     }
-    try out.appendSlice(retain, body[cursor..]);
+    try out.appendSlice(retain, pre_body[cursor..]);
     return .{ try out.toOwnedSlice(retain), class };
 }
 
@@ -2243,7 +2336,7 @@ test "pathToEntityId: strips ids and sanitizes nested path" {
 
 test "percentDecodeAlloc: spaces and hex" {
     const gpa = std.testing.allocator;
-    const d = try percentDecodeAlloc(gpa, "Home%20aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/Nested%20Guide.md");
+    const d = try page_assets.percentDecodeAlloc(gpa, "Home%20aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/Nested%20Guide.md");
     defer gpa.free(d);
     try std.testing.expectEqualStrings("Home aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/Nested Guide.md", d);
 }
@@ -2414,4 +2507,404 @@ test "fixture: notion end-to-end determinism + immutability + nested links + rev
 
     Io.Dir.cwd().deleteTree(io, out_a) catch {};
     Io.Dir.cwd().deleteTree(io, out_b) catch {};
+}
+
+test "fixture: notion media exact parent paths, traversal refusal, and common image forms" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const export_dir = "fixtures/.test-notion-media-adversarial";
+    const out = "fixtures/.test-notion-media-adversarial-out";
+    Io.Dir.cwd().deleteTree(io, export_dir) catch {};
+    Io.Dir.cwd().deleteTree(io, out) catch {};
+    defer Io.Dir.cwd().deleteTree(io, export_dir) catch {};
+    defer Io.Dir.cwd().deleteTree(io, out) catch {};
+
+    try Io.Dir.cwd().createDirPath(io, export_dir ++ "/Home/Nested");
+    try Io.Dir.cwd().createDirPath(io, export_dir ++ "/Home/media");
+    try Io.Dir.cwd().createDirPath(io, export_dir ++ "/Other");
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/Home/media/pic.png", .data = "home-pic" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/Other/pic.png", .data = "other-pic" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/escape.png", .data = "escape" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/Home.md", .data = "# Home\n" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/Home/Nested/Page.md", .data =
+        \\# Page
+        \\
+        \\Exact: ![exact](../media/pic.png)
+        \\Escape: ![escape](../../../escape.png)
+        \\HTML: <img src="../media/pic.png" alt="pic">
+        \\Ref: ![ref][hero]
+        \\Missing HTML: <img src="../media/missing.png">
+        \\
+        \\[hero]: ../media/pic.png
+        \\
+    });
+
+    try run(io, gpa, .{ .export_dir = export_dir, .out_dir = out, .quiet = true });
+    var root = try Io.Dir.cwd().openDir(io, out, .{});
+    defer root.close(io);
+
+    const page = try readFileAlloc(io, root, "content/Home/Nested/Page.md", gpa);
+    defer gpa.free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![exact](Page.assets/Home/media/pic.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![escape](../../../escape.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<img src=\"Page.assets/Home/media/pic.png\" alt=\"pic\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "[hero]: Page.assets/Home/media/pic.png") != null);
+
+    const copied = try readFileAlloc(io, root, "content/Home/Nested/Page.assets/Home/media/pic.png", gpa);
+    defer gpa.free(copied);
+    try std.testing.expectEqualStrings("home-pic", copied);
+    try std.testing.expect(!pathExists(io, root, "content/Home/Nested/Page.assets/Other/pic.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Home/Nested/Page.assets/escape.png"));
+    try std.testing.expect(!pathExists(io, root, "media/Home/media/pic.png"));
+
+    const report = try readFileAlloc(io, root, "report.json", gpa);
+    defer gpa.free(report);
+    try std.testing.expect(std.mem.indexOf(u8, report, "unsafe absolute or root-escaping local reference refused") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "local media reference rewritten to page-local asset") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "basename fallback refused") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "multiple matching media targets") == null);
+}
+
+fn expectReportLinkResolved(report: []const u8, allocator: std.mem.Allocator, raw: []const u8, resolved_to: []const u8) !void {
+    const raw_needle = try std.fmt.allocPrint(allocator, "\"raw\": \"{s}\"", .{raw});
+    defer allocator.free(raw_needle);
+    const resolved_needle = try std.fmt.allocPrint(allocator, "\"resolved_to\": \"{s}\"", .{resolved_to});
+    defer allocator.free(resolved_needle);
+    const pos = std.mem.indexOf(u8, report, raw_needle) orelse return error.TestUnexpectedResult;
+    const end = std.mem.indexOfPos(u8, report, pos, "\n    }") orelse report.len;
+    try std.testing.expect(std.mem.indexOf(u8, report[pos..end], resolved_needle) != null);
+}
+
+test "fixture: notion reference boundary classification decoding and A/B/A evidence" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const export_dir = "fixtures/.test-notion-reference-boundary";
+    const out = "fixtures/.test-notion-reference-boundary-out";
+    Io.Dir.cwd().deleteTree(io, export_dir) catch {};
+    Io.Dir.cwd().deleteTree(io, out) catch {};
+    defer Io.Dir.cwd().deleteTree(io, export_dir) catch {};
+    defer Io.Dir.cwd().deleteTree(io, out) catch {};
+
+    try Io.Dir.cwd().createDirPath(io, export_dir ++ "/Home/Nested/C:/Windows");
+    try Io.Dir.cwd().createDirPath(io, export_dir ++ "/Home/media");
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/Home.md", .data = "# Home\n" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/Home/media/plus+one.png", .data = "plus" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/Home/media/plus one.png", .data = "space" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/Home/media/evil.png", .data = "evil" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/Home/media/proto.png", .data = "proto" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/Home/media/a.png", .data = "a" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/Home/media/b.png", .data = "b" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/Home/Nested/C:/Windows/win.ini", .data = "drive" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/Home/Nested/Page.md", .data =
+        \\# Page
+        \\
+        \\Plus: ![plus](../media/plus+one.png)
+        \\Space: ![space](../media/plus%20one.png)
+        \\External: ![x](HTTPS://evil.test/evil.png)
+        \\Blob: ![x](BLOB:evil.png)
+        \\Proto: ![x](//evil.test/proto.png)
+        \\Drive: ![x](C:/Windows/win.ini)
+        \\A1: ![a1](../media/a.png)
+        \\B: ![b](../media/b.png)
+        \\A2: ![a2](../media/a.png)
+        \\
+    });
+
+    try run(io, gpa, .{ .export_dir = export_dir, .out_dir = out, .quiet = true });
+    var root = try Io.Dir.cwd().openDir(io, out, .{});
+    defer root.close(io);
+
+    const plus = try readFileAlloc(io, root, "content/Home/Nested/Page.assets/Home/media/plus-one.png", gpa);
+    defer gpa.free(plus);
+    try std.testing.expectEqualStrings("plus", plus);
+    const space = try readFileAlloc(io, root, "content/Home/Nested/Page.assets/Home/media/plus-one-2.png", gpa);
+    defer gpa.free(space);
+    try std.testing.expectEqualStrings("space", space);
+    try std.testing.expect(!pathExists(io, root, "content/Home/Nested/Page.assets/Home/media/evil.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Home/Nested/Page.assets/Home/media/proto.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Home/Nested/Page.assets/Home/Nested/C:/Windows/win.ini"));
+
+    const page = try readFileAlloc(io, root, "content/Home/Nested/Page.md", gpa);
+    defer gpa.free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![x](HTTPS://evil.test/evil.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![x](BLOB:evil.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![x](//evil.test/proto.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![x](C:/Windows/win.ini)") != null);
+
+    const report = try readFileAlloc(io, root, "report.json", gpa);
+    defer gpa.free(report);
+    try std.testing.expect(std.mem.indexOf(u8, report, "unsafe absolute, drive-prefixed, or Windows-separator local reference refused") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "external or fragment target left unchanged") != null);
+    try expectReportLinkResolved(report, gpa, "![plus](../media/plus+one.png)", "content/Home/Nested/Page.assets/Home/media/plus-one.png");
+    try expectReportLinkResolved(report, gpa, "![space](../media/plus%20one.png)", "content/Home/Nested/Page.assets/Home/media/plus-one-2.png");
+    try expectReportLinkResolved(report, gpa, "![a1](../media/a.png)", "content/Home/Nested/Page.assets/Home/media/a.png");
+    try expectReportLinkResolved(report, gpa, "![b](../media/b.png)", "content/Home/Nested/Page.assets/Home/media/b.png");
+    try expectReportLinkResolved(report, gpa, "![a2](../media/a.png)", "content/Home/Nested/Page.assets/Home/media/a.png");
+}
+
+test "fixture: notion fenced and inline-code media never copy while later active media does" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const export_dir = "fixtures/.test-notion-code-scan";
+    const out = "fixtures/.test-notion-code-scan-out";
+    Io.Dir.cwd().deleteTree(io, export_dir) catch {};
+    Io.Dir.cwd().deleteTree(io, out) catch {};
+    defer Io.Dir.cwd().deleteTree(io, export_dir) catch {};
+    defer Io.Dir.cwd().deleteTree(io, out) catch {};
+
+    try Io.Dir.cwd().createDirPath(io, export_dir ++ "/media");
+    for ([_][]const u8{ "active.png", "after.png", "final.png", "fenced.png", "tilde.png", "code.png", "still-fenced.png" }) |name| {
+        const source_file = try std.fmt.allocPrint(gpa, "{s}/media/{s}", .{ export_dir, name });
+        defer gpa.free(source_file);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = source_file, .data = name });
+    }
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/Page.md", .data =
+        \\# Page
+        \\
+        \\![active](media/active.png)
+        \\```markdown
+        \\![fenced](media/fenced.png)
+        \\```
+        \\~~~markdown
+        \\![tilde](media/tilde.png)
+        \\~~~
+        \\`![code](media/code.png)`
+        \\prefix ``` this triple-backtick run is inline text, not a fence
+        \\![after](media/after.png)
+        \\````markdown
+        \\![still-fenced](media/still-fenced.png)
+        \\```
+        \\````
+        \\![final](media/final.png)
+        \\
+    });
+
+    try run(io, gpa, .{ .export_dir = export_dir, .out_dir = out, .quiet = true });
+    var root = try Io.Dir.cwd().openDir(io, out, .{});
+    defer root.close(io);
+    for ([_][]const u8{ "active.png", "after.png", "final.png" }) |name| {
+        const copied_path = try std.fmt.allocPrint(gpa, "content/Page.assets/media/{s}", .{name});
+        defer gpa.free(copied_path);
+        const copied = try readFileAlloc(io, root, copied_path, gpa);
+        defer gpa.free(copied);
+        try std.testing.expectEqualStrings(name, copied);
+    }
+    for ([_][]const u8{ "fenced.png", "tilde.png", "code.png", "still-fenced.png" }) |name| {
+        const missing_path = try std.fmt.allocPrint(gpa, "content/Page.assets/media/{s}", .{name});
+        defer gpa.free(missing_path);
+        try std.testing.expect(!pathExists(io, root, missing_path));
+    }
+    const page = try readFileAlloc(io, root, "content/Page.md", gpa);
+    defer gpa.free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "`![code](media/code.png)`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![after](Page.assets/media/after.png)") != null);
+}
+
+test "fixture: notion container fences protect inactive media and mark container hits unsupported" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const export_dir = "fixtures/.test-notion-container-scan";
+    const out = "fixtures/.test-notion-container-scan-out";
+    Io.Dir.cwd().deleteTree(io, export_dir) catch {};
+    Io.Dir.cwd().deleteTree(io, out) catch {};
+    defer Io.Dir.cwd().deleteTree(io, export_dir) catch {};
+    defer Io.Dir.cwd().deleteTree(io, out) catch {};
+
+    try Io.Dir.cwd().createDirPath(io, export_dir ++ "/media");
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/inactive.png", .data = "inactive" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/active.png", .data = "active" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/list.png", .data = "list" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/Page.md", .data =
+        \\# Page
+        \\
+        \\> ```markdown
+        \\> ![inactive](media/inactive.png)
+        \\> ```
+        \\> ![quote-active](media/active.png)
+        \\
+        \\- ```markdown
+        \\  ![inactive](media/inactive.png)
+        \\  ```
+        \\- ![list-active](media/list.png)
+        \\
+        \\![top-active](media/active.png)
+        \\
+    });
+
+    try run(io, gpa, .{ .export_dir = export_dir, .out_dir = out, .quiet = true });
+    var root = try Io.Dir.cwd().openDir(io, out, .{});
+    defer root.close(io);
+    try std.testing.expect(pathExists(io, root, "content/Page.assets/media/active.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Page.assets/media/inactive.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Page.assets/media/list.png"));
+
+    const page = try readFileAlloc(io, root, "content/Page.md", gpa);
+    defer gpa.free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "> ![inactive](media/inactive.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "> ![quote-active](media/active.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "- ![list-active](media/list.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![top-active](Page.assets/media/active.png)") != null);
+
+    const report = try readFileAlloc(io, root, "report.json", gpa);
+    defer gpa.free(report);
+    try std.testing.expect(std.mem.indexOf(u8, report, "unsupported_container: container-context reference left unchanged") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"![top-active](media/active.png)\"") != null);
+}
+
+test "fixture: notion conservative scanner adversarial matrix" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const export_dir = "fixtures/.test-notion-scanner-matrix";
+    const out = "fixtures/.test-notion-scanner-matrix-out";
+    Io.Dir.cwd().deleteTree(io, export_dir) catch {};
+    Io.Dir.cwd().deleteTree(io, out) catch {};
+    defer Io.Dir.cwd().deleteTree(io, export_dir) catch {};
+    defer Io.Dir.cwd().deleteTree(io, out) catch {};
+
+    try Io.Dir.cwd().createDirPath(io, export_dir ++ "/media");
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/active.png", .data = "active" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/inactive.png", .data = "inactive" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/comment.png", .data = "comment" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/img.png", .data = "img" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/trailing.png", .data = "wrong" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/trailing.png ", .data = "right" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/dead.png", .data = "dead" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/dead2.png", .data = "dead2" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/dead3.png", .data = "dead3" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/#hash.png", .data = "hashcorrect" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/?query.png", .data = "querycorrect" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/Page.md", .data =
+        \\# Page
+        \\
+        \\> ```markdown
+        \\> ![qinactive](media/inactive.png)
+        \\>```
+        \\![qactive](media/active.png)
+        \\
+        \\  > ```
+        \\  > ![indent-inactive](media/inactive.png)
+        \\  > ```
+        \\![indent-active](media/active.png)
+        \\
+        \\<!--
+        \\<img src="media/comment.png">
+        \\![cm](media/comment.png)
+        \\-->
+        \\![post-comment](media/active.png)
+        \\<!-- <img src="media/comment.png"> -->
+        \\![post-same-line](media/active.png)
+        \\
+        \\> [imgref]: media/img.png
+        \\![use][imgref]
+        \\
+        \\> ![container-first][mix]
+        \\![active-first][mix]
+        \\[mix]: media/active.png
+        \\
+        \\![active-second][mix2]
+        \\> ![container-second][mix2]
+        \\[mix2]: media/active.png
+        \\
+        \\![trail](<media/trailing.png >)
+        \\
+        \\![dupuse][dup]
+        \\[dup]: media/active.png
+        \\[dup]: media/dead.png
+        \\
+        \\<!--
+        \\![crefu][cref]
+        \\[cref]: media/comment.png
+        \\-->
+        \\<!-- ![samec][samec] -->
+        \\<!-- [samec]: media/comment.png -->
+        \\
+        \\![hash-root](%23hash.png)
+        \\![query-root](%3Fquery.png)
+        \\
+        \\```markdown
+        \\<!--
+        \\![fence-comment](media/dead3.png)
+        \\-->
+        \\```
+        \\![after-code-comment](media/active.png)
+        \\
+        \\![baduse][bad]
+        \\[bad]: media/dead.png trailing-garbage
+        \\[bad]: media/active.png
+        \\
+        \\![multiuse][multi]
+        \\[multi]:
+        \\  media/dead2.png
+        \\
+        \\```markdown
+        \\![fencedpair][fp]
+        \\[fp]: media/dead2.png
+        \\```
+        \\
+        \\    ![indentedpair][ip]
+        \\    [ip]: media/dead3.png
+        \\
+    });
+
+    try run(io, gpa, .{ .export_dir = export_dir, .out_dir = out, .quiet = true });
+    var root = try Io.Dir.cwd().openDir(io, out, .{});
+    defer root.close(io);
+    try std.testing.expect(pathExists(io, root, "content/Page.assets/media/active.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Page.assets/media/inactive.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Page.assets/media/comment.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Page.assets/media/img.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Page.assets/media/dead.png"));
+
+    const page = try readFileAlloc(io, root, "content/Page.md", gpa);
+    defer gpa.free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "> ![qinactive](media/inactive.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![qactive](Page.assets/media/active.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "  > ![indent-inactive](media/inactive.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![indent-active](Page.assets/media/active.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<img src=\"media/comment.png\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![post-comment](Page.assets/media/active.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![post-same-line](Page.assets/media/active.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "[mix]: Page.assets/media/active.png") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "[mix2]: Page.assets/media/active.png") != null);
+
+    const report = try readFileAlloc(io, root, "report.json", gpa);
+    defer gpa.free(report);
+    try std.testing.expect(std.mem.indexOf(u8, report, "html_comment: commented reference left unchanged") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "unsupported_container: container-context reference left unchanged") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"![active-first][mix]\"") == null); // definitions carry rewrite evidence
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"[mix]: media/active.png") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"![container-first][mix]\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"![container-second][mix2]\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "[imgref]: media/img.png") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "duplicate_reference_definition: overridden later definition left unchanged") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"![crefu][cref]\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"[cref]: media/comment.png") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"![samec][samec]\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "invalid_reference_definition: unsupported or malformed definition left unchanged") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"[bad]: media/dead.png trailing-garbage") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"[multi]:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"![fencedpair][fp]\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"[fp]: media/dead2.png") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"![indentedpair][ip]\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"    [ip]: media/dead3.png") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"![after-code-comment](media/active.png)\"") != null);
+
+    const trailing = try readFileAlloc(io, root, "content/Page.assets/media/trailing.png", gpa);
+    defer gpa.free(trailing);
+    try std.testing.expectEqualStrings("right", trailing);
+    try std.testing.expect(std.mem.indexOf(u8, page, "[dup]: Page.assets/media/active.png") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "[dup]: media/dead.png") != null);
+    try std.testing.expect(!pathExists(io, root, "content/Page.assets/media/dead2.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Page.assets/media/dead3.png"));
+    const hash_bytes = try readFileAlloc(io, root, "content/Page.assets/hash.png", gpa);
+    defer gpa.free(hash_bytes);
+    try std.testing.expectEqualStrings("hashcorrect", hash_bytes);
+    const query_bytes = try readFileAlloc(io, root, "content/Page.assets/query.png", gpa);
+    defer gpa.free(query_bytes);
+    try std.testing.expectEqualStrings("querycorrect", query_bytes);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![hash-root](Page.assets/hash.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![query-root](Page.assets/query.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "[bad]: media/dead.png trailing-garbage") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "[bad]: Page.assets/media/active.png") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![after-code-comment](Page.assets/media/active.png)") != null);
 }

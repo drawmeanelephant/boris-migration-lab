@@ -85,7 +85,7 @@ exact vault path/stem, exact mapped entity ID, a sanitized ID, path-suffix
 matches, and unique basename/last-segment matches. Multiple matches are
 ambiguous; no match is unresolved. Templater / `${…}` / `<%…%>` wiki targets
 are separated from ordinary missing links and remain raw. Link-like text in
-fenced code is left untouched.
+fenced code is left untouched. Wiki and Markdown/HTML media scanning uses the shared `page_assets.zig` lexer, including tilde fences, inline code spans, conservative indented-code protection, and uncertain blockquote/list-container protection, code-precedence multiline HTML-comment protection, strict invalid/duplicate reference-definition evidence. Protected or uncertain forms are never copied or rewritten; container uncertainty is recorded as `unsupported_container` human-review evidence rather than `skipped_fence`.
 
 The scanner handles single-line `[[…]]` and `![[…]]` forms, aliases, heading
 or block fragments, and numeric embed-size parameters. Heading and block
@@ -93,7 +93,7 @@ references are not resolved to heading IDs. Numeric embed sizes are not
 translated.
 
 Embeds resolve attachments before notes. For an attachment, recognized image
-extensions become Markdown images and other files become Markdown links.
+extensions become Markdown images and other files become Markdown links. Ordinary non-embed wiki links and Markdown inline links to local non-image media use the same boundary after note resolution fails or is absent: exact/safe local attachment targets are copied page-locally and rewritten as Markdown links, while ambiguous, unsafe, unresolved, external, or empty targets remain raw with explicit evidence.
 An embed of a note is flattened to a plain `[[entity-id]]` link, with a
 `note_embed` report hazard; its body is not inlined or synchronized. Missing,
 ambiguous, unsafe, fragment-bearing, and unsupported embed forms are not
