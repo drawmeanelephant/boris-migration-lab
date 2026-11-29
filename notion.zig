@@ -612,6 +612,7 @@ pub const MdLinkHit = struct {
     start: usize,
     end: usize,
     in_fence: bool,
+    protection: page_assets.MarkdownProtection,
 };
 
 pub fn scanMarkdownLinks(allocator: std.mem.Allocator, body: []const u8) ![]MdLinkHit {
@@ -639,6 +640,7 @@ pub fn scanMarkdownLinks(allocator: std.mem.Allocator, body: []const u8) ![]MdLi
             .end = hit.end,
             // Historical field name: the shared scanner also marks inline code.
             .in_fence = hit.protection != .active,
+            .protection = hit.protection,
         });
     }
     return try hits.toOwnedSlice(allocator);
@@ -984,7 +986,7 @@ fn rewriteLocalMediaForms(
     referenced: *std.ArrayList([]const u8),
     asset_planner: *page_assets.Planner,
 ) !struct { []const u8, ConversionClass } {
-    const hits = try page_assets.scanLocalMediaReferences(retain, body, false);
+    const hits = try page_assets.scanLocalMediaReferences(retain, body, false, false);
     if (hits.len == 0) return .{ try retain.dupe(u8, body), .exact };
 
     var out: std.ArrayList(u8) = .empty;
@@ -999,7 +1001,14 @@ fn rewriteLocalMediaForms(
         const raw = body[hit.start..hit.end];
         if (hit.protection != .active) {
             try out.appendSlice(retain, raw);
-            try appendLocalMediaFinding(retain, page_links, page_export_path, raw, .skipped_fence, null, "inside fenced or inline code; left unchanged");
+            if (hit.protection == .unsupported_container) {
+                class = ConversionClass.worse(class, .human_review);
+                try appendLocalMediaFinding(retain, page_links, page_export_path, raw, .unresolved, null, "unsupported_container: container-context reference left unchanged");
+            } else if (hit.protection == .indented_code) {
+                try appendLocalMediaFinding(retain, page_links, page_export_path, raw, .skipped_fence, null, "inside indented code; left unchanged");
+            } else {
+                try appendLocalMediaFinding(retain, page_links, page_export_path, raw, .skipped_fence, null, "inside fenced or inline code; left unchanged");
+            }
             continue;
         }
         const interpreted = switch (try page_assets.interpretLocalReference(retain, hit.target)) {
@@ -1105,11 +1114,18 @@ fn rewriteBody(
         const raw_full = pre_body[hit.start..hit.end];
         if (hit.in_fence) {
             try out.appendSlice(retain, raw_full);
+            const unsupported_container = hit.protection == .unsupported_container;
+            if (unsupported_container) class = ConversionClass.worse(class, .human_review);
             try page_links.append(retain, .{
                 .source_path = page_export_path,
                 .raw = try retain.dupe(u8, raw_full),
-                .status = .skipped_fence,
-                .note = "inside fenced or inline code; left unchanged",
+                .status = if (unsupported_container) .unresolved else .skipped_fence,
+                .note = if (unsupported_container)
+                    "unsupported_container: container-context reference left unchanged"
+                else if (hit.protection == .indented_code)
+                    "inside indented code; left unchanged"
+                else
+                    "inside fenced or inline code; left unchanged",
             });
             continue;
         }
@@ -2674,4 +2690,55 @@ test "fixture: notion fenced and inline-code media never copy while later active
     defer gpa.free(page);
     try std.testing.expect(std.mem.indexOf(u8, page, "`![code](media/code.png)`") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "![after](Page.assets/media/after.png)") != null);
+}
+
+test "fixture: notion container fences protect inactive media and mark container hits unsupported" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const export_dir = "fixtures/.test-notion-container-scan";
+    const out = "fixtures/.test-notion-container-scan-out";
+    Io.Dir.cwd().deleteTree(io, export_dir) catch {};
+    Io.Dir.cwd().deleteTree(io, out) catch {};
+    defer Io.Dir.cwd().deleteTree(io, export_dir) catch {};
+    defer Io.Dir.cwd().deleteTree(io, out) catch {};
+
+    try Io.Dir.cwd().createDirPath(io, export_dir ++ "/media");
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/inactive.png", .data = "inactive" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/active.png", .data = "active" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/list.png", .data = "list" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/Page.md", .data =
+        \\# Page
+        \\
+        \\> ```markdown
+        \\> ![inactive](media/inactive.png)
+        \\> ```
+        \\> ![quote-active](media/active.png)
+        \\
+        \\- ```markdown
+        \\  ![inactive](media/inactive.png)
+        \\  ```
+        \\- ![list-active](media/list.png)
+        \\
+        \\![top-active](media/active.png)
+        \\
+    });
+
+    try run(io, gpa, .{ .export_dir = export_dir, .out_dir = out, .quiet = true });
+    var root = try Io.Dir.cwd().openDir(io, out, .{});
+    defer root.close(io);
+    try std.testing.expect(pathExists(io, root, "content/Page.assets/media/active.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Page.assets/media/inactive.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Page.assets/media/list.png"));
+
+    const page = try readFileAlloc(io, root, "content/Page.md", gpa);
+    defer gpa.free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "> ![inactive](media/inactive.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "> ![quote-active](media/active.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "- ![list-active](media/list.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![top-active](Page.assets/media/active.png)") != null);
+
+    const report = try readFileAlloc(io, root, "report.json", gpa);
+    defer gpa.free(report);
+    try std.testing.expect(std.mem.indexOf(u8, report, "unsupported_container: container-context reference left unchanged") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"![top-active](media/active.png)\"") != null);
 }

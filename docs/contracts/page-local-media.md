@@ -24,6 +24,18 @@ media may not.
   or copied; unclosed backtick runs are literal text and cannot suppress later
   active references. This is deliberate importer lexing, not a claim of full
   CommonMark coverage.
+
+  Container-aware Markdown is intentionally conservative. Simple
+  blockquote/list-prefixed fence-looking lines open an uncertain container
+  fence region, and references on explicitly container-prefixed lines are left
+  raw with `unsupported_container` human-review evidence rather than copied or
+  mislabeled as ordinary fenced code. Lines indented by four spaces or a tab
+  are treated as indented code and are never rewritten. The importer does not
+  prove complex container continuation semantics; uncertainty always means no
+  copy and no rewrite. Empty inline/HTML destinations are explicit non-local
+  evidence instead of zero-hit pass-through. External, protocol-relative,
+  data, fragment, empty, and otherwise non-local forms are never rewritten and
+  must leave precise evidence.
 - Interpret the user-supplied reference once at the shared boundary before any
   page-relative join or inventory lookup. Percent decoding is path decoding:
   valid `%XX` triplets decode, malformed/truncated percent sequences remain

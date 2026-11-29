@@ -459,6 +459,11 @@ pub const MarkdownProtection = enum {
     active,
     fenced_code,
     inline_code,
+    /// Container-prefixed context whose exact active/inactive semantics the
+    /// conservative importer does not prove. Never copy or rewrite these hits.
+    unsupported_container,
+    /// Line indented as a code block. Never copy or rewrite these hits.
+    indented_code,
 };
 
 pub const MarkdownReferenceKind = enum {
@@ -544,6 +549,73 @@ fn isFenceClosing(line: []const u8, open: FenceOpen) bool {
     return trimMarkdownSpace(line[end..]).len == 0;
 }
 
+fn orderedListMarkerEnd(line: []const u8, start: usize) ?usize {
+    var pos = start;
+    var digits: usize = 0;
+    while (pos < line.len and line[pos] >= '0' and line[pos] <= '9' and digits < 10) {
+        pos += 1;
+        digits += 1;
+    }
+    if (digits == 0 or digits > 9 or pos >= line.len) return null;
+    if (line[pos] != '.' and line[pos] != ')') return null;
+    pos += 1;
+    if (pos >= line.len or (line[pos] != ' ' and line[pos] != '\t')) return null;
+    while (pos < line.len and (line[pos] == ' ' or line[pos] == '\t')) pos += 1;
+    return pos;
+}
+
+/// Strip one or more simple blockquote/list marker prefixes. This is not a
+/// container parser; it only recognizes explicit markers so uncertain contexts
+/// can be protected conservatively.
+fn containerPrefixLen(line: []const u8) usize {
+    var pos: usize = 0;
+    var consumed_any = false;
+    while (pos < line.len) {
+        var cursor = pos;
+        var spaces: usize = 0;
+        while (cursor < line.len and line[cursor] == ' ' and spaces <= 3) {
+            cursor += 1;
+            spaces += 1;
+        }
+        if (spaces > 3 or cursor >= line.len) break;
+        if (line[cursor] == '>') {
+            cursor += 1;
+            if (cursor < line.len and line[cursor] == ' ') cursor += 1;
+            pos = cursor;
+            consumed_any = true;
+            continue;
+        }
+        if ((line[cursor] == '-' or line[cursor] == '+' or line[cursor] == '*') and
+            cursor + 1 < line.len and (line[cursor + 1] == ' ' or line[cursor + 1] == '\t'))
+        {
+            cursor += 1;
+            while (cursor < line.len and (line[cursor] == ' ' or line[cursor] == '\t')) cursor += 1;
+            pos = cursor;
+            consumed_any = true;
+            continue;
+        }
+        if (orderedListMarkerEnd(line, cursor)) |end| {
+            pos = end;
+            consumed_any = true;
+            continue;
+        }
+        break;
+    }
+    return if (consumed_any) pos else 0;
+}
+
+fn parseContainerFenceOpening(line: []const u8) ?FenceOpen {
+    const prefix = containerPrefixLen(line);
+    if (prefix == 0 or prefix >= line.len) return null;
+    return parseFenceOpening(line[prefix..]);
+}
+
+fn isIndentedCodeLine(line: []const u8) bool {
+    if (line.len == 0) return false;
+    if (line[0] == '\t') return true;
+    return line.len >= 4 and line[0] == ' ' and line[1] == ' ' and line[2] == ' ' and line[3] == ' ';
+}
+
 fn markProtection(map: []MarkdownProtection, start: usize, end: usize, protection: MarkdownProtection) void {
     for (map[start..end]) |*cell| cell.* = protection;
 }
@@ -580,19 +652,38 @@ fn scanMarkdownProtectionMap(allocator: std.mem.Allocator, body: []const u8) ![]
     for (map) |*cell| cell.* = .active;
 
     var open_fence: ?FenceOpen = null;
+    var open_container_fence: ?FenceOpen = null;
     var line_start: usize = 0;
     while (line_start < body.len) {
         var line_end = line_start;
         while (line_end < body.len and body[line_end] != '\n') line_end += 1;
         const raw_end = if (line_end < body.len) line_end + 1 else line_end;
         const line = body[line_start..line_end];
+        const container_prefix = containerPrefixLen(line);
+        const container_stripped = if (container_prefix < line.len) line[container_prefix..] else line[line.len..];
 
-        if (open_fence) |open| {
+        if (open_container_fence) |open| {
+            markProtection(map, line_start, raw_end, .unsupported_container);
+            // Accept either an explicitly container-prefixed closer or the
+            // indentation-only closer used by simple list items. If the form is
+            // ambiguous, remaining protected is the safe outcome.
+            if (isFenceClosing(line, open) or isFenceClosing(container_stripped, open)) open_container_fence = null;
+        } else if (open_fence) |open| {
             markProtection(map, line_start, raw_end, .fenced_code);
             if (isFenceClosing(line, open)) open_fence = null;
+        } else if (parseContainerFenceOpening(line)) |open| {
+            markProtection(map, line_start, raw_end, .unsupported_container);
+            open_container_fence = open;
         } else if (parseFenceOpening(line)) |open| {
             markProtection(map, line_start, raw_end, .fenced_code);
             open_fence = open;
+        } else if (container_prefix > 0) {
+            // The importer does not prove active reference semantics inside
+            // blockquote/list containers. Mark the whole line uncertain rather
+            // than accidentally treating container text as top-level Markdown.
+            markProtection(map, line_start, raw_end, .unsupported_container);
+        } else if (isIndentedCodeLine(line)) {
+            markProtection(map, line_start, raw_end, .indented_code);
         }
         line_start = raw_end;
     }
@@ -779,7 +870,8 @@ fn parseInlineTarget(body: []const u8, open_paren: usize) ?InlineTargetParse {
 
     const end = inlineConstructEnd(body, after_target) orelse return null;
     while (te > ts and (body[te - 1] == ' ' or body[te - 1] == '\t')) te -= 1;
-    if (te <= ts) return null;
+    // Empty targets are valid scan hits: they are non-local evidence and must
+    // not disappear merely because there is no destination to rewrite.
     return .{ .target_start = ts, .target_end = te, .end = end };
 }
 
@@ -938,7 +1030,7 @@ fn parseHtmlImg(body: []const u8, start: usize, protection: MarkdownProtection) 
             while (pos < tag_end and body[pos] != ' ' and body[pos] != '\t' and body[pos] != '\r' and body[pos] != '\n') pos += 1;
             te = pos;
         }
-        if (std.ascii.eqlIgnoreCase(name, "src") and te > ts) {
+        if (std.ascii.eqlIgnoreCase(name, "src") and te >= ts) {
             return .{
                 .kind = .html_img,
                 .start = start,
@@ -1088,6 +1180,7 @@ pub fn scanMarkdownReferences(allocator: std.mem.Allocator, body: []const u8, op
 // Compatibility-shaped media hit used by the emitters while their semantic
 // rewrite policies remain mode-specific. Scanning itself is shared above.
 pub const LocalMediaHitKind = enum {
+    markdown_inline_link,
     markdown_inline_image,
     markdown_reference_definition,
     html_img,
@@ -1103,8 +1196,9 @@ pub const LocalMediaHit = struct {
     protection: MarkdownProtection,
 };
 
-pub fn scanLocalMediaReferences(allocator: std.mem.Allocator, body: []const u8, include_inline_images: bool) ![]LocalMediaHit {
+pub fn scanLocalMediaReferences(allocator: std.mem.Allocator, body: []const u8, include_inline_images: bool, include_inline_links: bool) ![]LocalMediaHit {
     const scanned = try scanMarkdownReferences(allocator, body, .{
+        .include_markdown_inline_links = include_inline_links,
         .include_markdown_inline_images = include_inline_images,
         .include_reference_definitions = true,
         .include_html_img = true,
@@ -1115,6 +1209,7 @@ pub fn scanLocalMediaReferences(allocator: std.mem.Allocator, body: []const u8, 
     errdefer out.deinit(allocator);
     for (scanned) |hit| {
         const kind: LocalMediaHitKind = switch (hit.kind) {
+            .markdown_inline_link => .markdown_inline_link,
             .markdown_inline_image => .markdown_inline_image,
             .markdown_reference_definition => .markdown_reference_definition,
             .html_img => .html_img,
@@ -1185,7 +1280,7 @@ test "scanLocalMediaReferences finds inline, reference, and HTML image targets" 
         \\![fenced](assets/no.png)
         \\```
     ;
-    const hits = try scanLocalMediaReferences(a, body, true);
+    const hits = try scanLocalMediaReferences(a, body, true, false);
     try std.testing.expectEqual(@as(usize, 5), hits.len);
     try std.testing.expectEqual(LocalMediaHitKind.markdown_inline_image, hits[0].kind);
     try std.testing.expectEqualStrings("assets/one.png", hits[0].target);
@@ -1302,10 +1397,15 @@ test "markdown scanner protection matrix covers fences inline code and false ski
             .active_targets = "assets/alt-code.png",
             .protected_targets = "",
         },
+        .{
+            .input = "    ![x](indented.png)\n![x](active.png)",
+            .active_targets = "active.png",
+            .protected_targets = "indented.png",
+        },
     };
 
     for (cases) |case| {
-        const hits = try scanLocalMediaReferences(a, case.input, true);
+        const hits = try scanLocalMediaReferences(a, case.input, true, false);
         var active_count: usize = 0;
         var protected_count: usize = 0;
         for (hits) |hit| {
@@ -1337,11 +1437,11 @@ test "markdown scanner ignores reference definitions used only inside code" {
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const coded = "`<![x][hero]>`\n[hero]: assets/no.png";
-    const coded_hits = try scanLocalMediaReferences(a, coded, true);
+    const coded_hits = try scanLocalMediaReferences(a, coded, true, false);
     try std.testing.expectEqual(@as(usize, 0), coded_hits.len);
 
     const mixed = "`![x][unused]`\n![x][hero]\n[hero]: assets/yes.png\n[unused]: assets/no.png";
-    const mixed_hits = try scanLocalMediaReferences(a, mixed, true);
+    const mixed_hits = try scanLocalMediaReferences(a, mixed, true, false);
     try std.testing.expectEqual(@as(usize, 1), mixed_hits.len);
     try std.testing.expectEqualStrings("assets/yes.png", mixed_hits[0].target);
 }
