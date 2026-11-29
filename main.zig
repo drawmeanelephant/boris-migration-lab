@@ -84,6 +84,7 @@ const enex_emit = @import("enex_emit.zig");
 const substack = @import("substack.zig");
 const substack_emit = @import("substack_emit.zig");
 const modes = @import("modes.zig");
+const progress = @import("progress.zig");
 
 pub const ExitCode = modes.ExitCode;
 pub const Mode = modes.Mode;
@@ -114,6 +115,12 @@ pub fn parseOptions(args: []const []const u8) ParseError!Options {
             options.version = true;
         } else if (std.mem.eql(u8, arg, "--quiet") or std.mem.eql(u8, arg, "-q")) {
             options.quiet = true;
+        } else if (std.mem.eql(u8, arg, "--list-modes")) {
+            options.list_modes = true;
+        } else if (std.mem.eql(u8, arg, "--json")) {
+            options.json = true;
+        } else if (std.mem.eql(u8, arg, "--progress-json")) {
+            options.progress_json = true;
         } else if (std.mem.startsWith(u8, arg, "--mode=")) {
             const value = arg["--mode=".len..];
             if (value.len == 0) return error.MissingValue;
@@ -359,13 +366,24 @@ pub fn main(init: std.process.Init) u8 {
         args_list.appendAssumeCapacity(a);
     }
 
-    const opts = parseOptions(args_list.items) catch |err| {
-        switch (err) {
-            error.UnknownFlag => std.log.err("unknown argument (try --help)", .{}),
-            error.MissingValue => std.log.err("missing value for flag (try --help)", .{}),
-            error.InvalidValue => std.log.err("invalid flag value (try --help)", .{}),
+    const progress_requested = for (args_list.items) |arg| {
+        if (std.mem.eql(u8, arg, "--progress-json")) break true;
+    } else false;
+
+    var opts = parseOptions(args_list.items) catch |err| {
+        const message = switch (err) {
+            error.UnknownFlag => "unknown argument (try --help)",
+            error.MissingValue => "missing value for flag (try --help)",
+            error.InvalidValue => "invalid flag value (try --help)",
+        };
+        if (progress_requested) {
+            const emitter = progress.Emitter{ .io = io, .a = cold, .enabled = true };
+            emitter.hello(tool_id);
+            emitter.failure(@errorName(err), message, null);
+        } else {
+            std.log.err("{s}", .{message});
+            printUsage();
         }
-        printUsage();
         return ExitCode.usage.int();
     };
 
@@ -382,7 +400,97 @@ pub fn main(init: std.process.Init) u8 {
         return ExitCode.success.int();
     }
 
-    return modes.dispatch(io, gpa, opts);
+    if (opts.list_modes) {
+        if (!opts.json) {
+            if (opts.progress_json) {
+                const emitter = progress.Emitter{ .io = io, .a = cold, .enabled = true };
+                emitter.hello(tool_id);
+                emitter.failure("MissingRequiredFlag", "--list-modes requires --json", null);
+            } else {
+                std.log.err("--list-modes requires --json", .{});
+            }
+            return ExitCode.usage.int();
+        }
+        var catalog: std.ArrayList(u8) = .empty;
+        defer catalog.deinit(cold);
+        modes.appendModeCatalogJson(cold, &catalog, tool_id) catch {
+            std.log.err("out of memory rendering mode catalog", .{});
+            return ExitCode.io_error.int();
+        };
+        var stdout_buffer: [4096]u8 = undefined;
+        var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buffer);
+        stdout_writer.interface.writeAll(catalog.items) catch {
+            std.log.err("failed to write mode catalog", .{});
+            return ExitCode.io_error.int();
+        };
+        stdout_writer.interface.flush() catch {
+            std.log.err("failed to write mode catalog", .{});
+            return ExitCode.io_error.int();
+        };
+        return ExitCode.success.int();
+    }
+
+    if (opts.json) {
+        if (opts.progress_json) {
+            const emitter = progress.Emitter{ .io = io, .a = cold, .enabled = true };
+            emitter.hello(tool_id);
+            emitter.failure("UsageError", "--json currently requires --list-modes", null);
+        } else {
+            std.log.err("--json currently requires --list-modes", .{});
+        }
+        return ExitCode.usage.int();
+    }
+
+    if (opts.progress_json) opts.quiet = true;
+
+    const entry = modes.entryForMode(opts.mode);
+    const emitter = progress.Emitter{
+        .io = io,
+        .a = cold,
+        .enabled = opts.progress_json,
+    };
+    emitter.hello(tool_id);
+    emitter.phaseStarted("validate", entry.names[0]);
+
+    if (opts.mode != .astro_import_apply) {
+        const symlink_component = publication.findSymlinkAlongPath(io, cold, opts.out_dir) catch {
+            emitter.failure("OutOfMemory", "out of memory validating --out", null);
+            return ExitCode.io_error.int();
+        };
+        if (symlink_component) |component| {
+            defer cold.free(component);
+            const message = std.fmt.allocPrint(cold, "OutputSymlink: --out {s} resolves through symlink {s}", .{ opts.out_dir, component }) catch {
+                emitter.failure("OutOfMemory", "out of memory rendering OutputSymlink diagnostic", null);
+                return ExitCode.io_error.int();
+            };
+            defer cold.free(message);
+            emitter.phaseFinished("validate", entry.names[0]);
+            if (!opts.progress_json) {
+                std.log.err("migration-lab ({s}) failed: {s}", .{ entry.names[0], message });
+            }
+            emitter.failure("OutputSymlink", message, component);
+            return ExitCode.usage.int();
+        }
+    }
+    emitter.phaseFinished("validate", entry.names[0]);
+
+    const run_phase = @tagName(entry.kind);
+    modes.clearFailureDiagnostic();
+    emitter.phaseStarted(run_phase, entry.names[0]);
+    const exit_code = modes.dispatch(io, gpa, opts);
+    emitter.phaseFinished(run_phase, entry.names[0]);
+
+    if (exit_code == ExitCode.success.int()) {
+        const output_path = if (opts.mode == .astro_import_apply) opts.destination orelse opts.out_dir else opts.out_dir;
+        emitter.done(exit_code, &.{output_path});
+    } else if (modes.lastFailureDiagnostic()) |failure| {
+        emitter.failure(failure.code, failure.message, null);
+    } else {
+        const code = if (exit_code == ExitCode.usage.int()) "UsageError" else "IoError";
+        const message = if (exit_code == ExitCode.usage.int()) "usage error" else "I/O error";
+        emitter.failure(code, message, null);
+    }
+    return exit_code;
 }
 
 // ---------------------------------------------------------------------------
@@ -412,14 +520,18 @@ fn runCli(a: std.mem.Allocator, args: []const []const u8) !std.process.RunResult
     return std.process.run(a, std.testing.io, .{ .argv = args });
 }
 
-fn expectCliExit(a: std.mem.Allocator, args: []const []const u8, exit_code: u8) !void {
-    const result = try runCli(a, args);
-    defer a.free(result.stdout);
-    defer a.free(result.stderr);
+fn expectRunExit(result: std.process.RunResult, exit_code: u8) !void {
     switch (result.term) {
         .exited => |code| if (code != exit_code) return error.UnexpectedExitCode,
         else => return error.UnexpectedTermination,
     }
+}
+
+fn expectCliExit(a: std.mem.Allocator, args: []const []const u8, exit_code: u8) !void {
+    const result = try runCli(a, args);
+    defer a.free(result.stdout);
+    defer a.free(result.stderr);
+    try expectRunExit(result, exit_code);
 }
 
 fn countRegularFiles(io: Io, dir: Io.Dir) !usize {
@@ -435,6 +547,22 @@ fn countRegularFiles(io: Io, dir: Io.Dir) !usize {
         else => return error.UnexpectedOutputEntry,
     };
     return count;
+}
+
+fn expectNdjsonEvents(a: std.mem.Allocator, stderr: []const u8, expected_events: []const []const u8) !void {
+    var lines = std.mem.splitScalar(u8, stderr, '\n');
+    var index: usize = 0;
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        if (index >= expected_events.len) return error.UnexpectedExtraProgressEvent;
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, line, .{});
+        const event = parsed.value.object.get("event") orelse return error.ProgressEventMissingEvent;
+        const event_name = event.string;
+        try std.testing.expectEqualStrings(expected_events[index], event_name);
+        parsed.deinit();
+        index += 1;
+    }
+    try std.testing.expectEqual(expected_events.len, index);
 }
 
 test "astro import apply public CLI publishes and independently verifies the fixture" {
@@ -578,6 +706,7 @@ test "astro import apply public CLI publishes and independently verifies the fix
 // here — its in-module tests currently leak under the testing allocator.)
 test {
     _ = modes;
+    _ = progress;
     _ = obsidian;
     _ = tinderbox;
     _ = notion;
@@ -605,6 +734,181 @@ test {
     _ = enex_emit;
     _ = substack;
     _ = substack_emit;
+}
+
+test "progress-json CLI emits NDJSON hello phases and done" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const cli = "zig-out/bin/boris-migration-lab";
+    try Io.Dir.cwd().access(io, cli, .{ .execute = true });
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const out = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/progress-out", .{tmp.sub_path});
+    defer a.free(out);
+    const out_arg = try std.fmt.allocPrint(a, "--out={s}", .{out});
+    defer a.free(out_arg);
+
+    const result = try runCli(a, &.{ cli, "--mode=jekyll", "--root=fixtures/mini-jekyll", out_arg, "--progress-json" });
+    defer a.free(result.stdout);
+    defer a.free(result.stderr);
+    try expectRunExit(result, 0);
+    try std.testing.expectEqual(@as(usize, 0), result.stdout.len);
+    try expectNdjsonEvents(a, result.stderr, &.{ "hello", "phase-started", "phase-finished", "phase-started", "phase-finished", "done" });
+    try std.testing.expect(std.mem.indexOf(u8, result.stderr, "\"event\":\"hello\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.stderr, "\"progress_schema\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.stderr, "\"event\":\"done\",\"exit\":0") != null);
+}
+
+test "progress-json OutputSymlink names the output and symlink path" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const cli = "zig-out/bin/boris-migration-lab";
+    try Io.Dir.cwd().access(io, cli, .{ .execute = true });
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    try tmp.dir.createDirPath(io, "real");
+    try tmp.dir.symLink(io, "real", "linked", .{ .is_directory = true });
+    const linked = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/linked", .{tmp.sub_path});
+    defer a.free(linked);
+    const out = try std.fmt.allocPrint(a, "{s}/out", .{linked});
+    defer a.free(out);
+    const out_arg = try std.fmt.allocPrint(a, "--out={s}", .{out});
+    defer a.free(out_arg);
+
+    const result = try runCli(a, &.{ cli, "--mode=jekyll", "--root=fixtures/mini-jekyll", out_arg, "--progress-json" });
+    defer a.free(result.stdout);
+    defer a.free(result.stderr);
+    try expectRunExit(result, 2);
+    try std.testing.expectEqual(@as(usize, 0), result.stdout.len);
+    try expectNdjsonEvents(a, result.stderr, &.{ "hello", "phase-started", "phase-finished", "error" });
+    try std.testing.expect(std.mem.indexOf(u8, result.stderr, "\"code\":\"OutputSymlink\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.stderr, out) != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.stderr, "resolves through symlink") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.stderr, linked) != null);
+
+    const human = try runCli(a, &.{ cli, "--mode=jekyll", "--root=fixtures/mini-jekyll", out_arg });
+    defer a.free(human.stdout);
+    defer a.free(human.stderr);
+    try expectRunExit(human, 2);
+    try std.testing.expect(std.mem.indexOf(u8, human.stderr, out) != null);
+    try std.testing.expect(std.mem.indexOf(u8, human.stderr, "resolves through symlink") != null);
+    try std.testing.expect(std.mem.indexOf(u8, human.stderr, linked) != null);
+}
+
+test "progress-json OutputNotOwned is an invocation refusal" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const cli = "zig-out/bin/boris-migration-lab";
+    try Io.Dir.cwd().access(io, cli, .{ .execute = true });
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    try tmp.dir.createDirPath(io, "out");
+    try tmp.dir.writeFile(io, .{ .sub_path = "out/stray.txt", .data = "not owned by migration-lab" });
+    const out = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/out", .{tmp.sub_path});
+    defer a.free(out);
+    const out_arg = try std.fmt.allocPrint(a, "--out={s}", .{out});
+    defer a.free(out_arg);
+
+    const result = try runCli(a, &.{ cli, "--mode=jekyll", "--root=fixtures/mini-jekyll", out_arg, "--progress-json" });
+    defer a.free(result.stdout);
+    defer a.free(result.stderr);
+    try expectRunExit(result, 2);
+    try expectNdjsonEvents(a, result.stderr, &.{ "hello", "phase-started", "phase-finished", "phase-started", "phase-finished", "error" });
+    try std.testing.expect(std.mem.indexOf(u8, result.stderr, "\"code\":\"OutputNotOwned\"") != null);
+}
+
+test "progress-json parse errors stay NDJSON" {
+    const a = std.testing.allocator;
+    const cli = "zig-out/bin/boris-migration-lab";
+    const result = try runCli(a, &.{ cli, "--progress-json", "--bogus" });
+    defer a.free(result.stdout);
+    defer a.free(result.stderr);
+    try expectRunExit(result, 2);
+    try std.testing.expectEqual(@as(usize, 0), result.stdout.len);
+    try expectNdjsonEvents(a, result.stderr, &.{ "hello", "error" });
+    try std.testing.expect(std.mem.indexOf(u8, result.stderr, "\"code\":\"UnknownFlag\"") != null);
+}
+
+test "list-modes catalog covers every registry mode" {
+    const a = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try modes.appendModeCatalogJson(a, &out, tool_id);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, out.items, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings(tool_id, root.get("tool").?.string);
+    try std.testing.expectEqual(@as(i64, 1), root.get("schema_version").?.integer);
+    const rows = root.get("modes").?.array.items;
+    try std.testing.expectEqual(modes.table.len, rows.len);
+    for (modes.table, rows) |entry, row| {
+        const object = row.object;
+        try std.testing.expectEqualStrings(entry.names[0], object.get("name").?.string);
+        try std.testing.expectEqual(entry.names.len - 1, object.get("aliases").?.array.items.len);
+        try std.testing.expectEqualStrings(@tagName(entry.kind), object.get("kind").?.string);
+        try std.testing.expectEqualStrings(entry.family, object.get("family").?.string);
+        try std.testing.expectEqualStrings(entry.format_id, object.get("format_id").?.string);
+        try std.testing.expectEqual(entry.flags.len, object.get("flags").?.array.items.len);
+        try std.testing.expectEqual(entry.writes.len, object.get("writes").?.array.items.len);
+    }
+}
+
+test "list-modes golden output is byte-stable" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const golden = try testReadFileAlloc(io, Io.Dir.cwd(), "fixtures/golden/list-modes.json", a);
+    defer a.free(golden);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try modes.appendModeCatalogJson(a, &out, tool_id);
+    try std.testing.expectEqualStrings(golden, out.items);
+}
+
+test "list-modes CLI output is deterministic and matches golden" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const cli = "zig-out/bin/boris-migration-lab";
+    try Io.Dir.cwd().access(io, cli, .{ .execute = true });
+
+    const first = try runCli(a, &.{ cli, "--list-modes", "--json" });
+    defer a.free(first.stdout);
+    defer a.free(first.stderr);
+    try expectRunExit(first, 0);
+    try std.testing.expectEqual(@as(usize, 0), first.stderr.len);
+
+    const second = try runCli(a, &.{ cli, "--list-modes", "--json" });
+    defer a.free(second.stdout);
+    defer a.free(second.stderr);
+    try expectRunExit(second, 0);
+    try std.testing.expectEqual(@as(usize, 0), second.stderr.len);
+    try std.testing.expectEqualStrings(first.stdout, second.stdout);
+
+    const golden = try testReadFileAlloc(io, Io.Dir.cwd(), "fixtures/golden/list-modes.json", a);
+    defer a.free(golden);
+    try std.testing.expectEqualStrings(golden, first.stdout);
+}
+
+test "parseOptions: list-modes machine flags" {
+    const o = try parseOptions(&.{ "boris-migration-lab", "--list-modes", "--json", "--progress-json" });
+    try std.testing.expect(o.list_modes);
+    try std.testing.expect(o.json);
+    try std.testing.expect(o.progress_json);
 }
 
 test "parseOptions: defaults and astro flags" {

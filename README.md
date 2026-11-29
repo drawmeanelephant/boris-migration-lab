@@ -307,6 +307,8 @@ zig build test   # with BORIS_BIN exported or `boris` on PATH (see Boris pins)
 |------|---------|---------|
 | `-h`, `--help` | | Print usage; exit 0 |
 | `-q`, `--quiet` | off | Suppress progress lines |
+| `--list-modes --json` | off | Print the deterministic mode catalog as JSON on stdout and exit 0 |
+| `--progress-json` | off | Print machine-readable NDJSON progress records on stderr and suppress human progress lines |
 | `--mode=MODE` | `astro` | `astro`, `astro-import-plan`, `astro-import-apply`, `wordpress` (`wp` / `wxr`), `wordpress-theme` (`wp-theme` / `kubrick-theme`), `instagram` (`ig` / `takeout`), `obsidian` (`obs` / `vault`), `tinderbox-inventory` (`tbx-inventory` / `tinderbox-inv`), `tinderbox` (`tinderbox-emit` / `tbx`), `notion` (`md-csv` / `notion-export`), `filed` (`filed-fyi`), `filed-scan`, `starlight` (`sl` / `evcc`), `asset-filename` (`assets` / `asset-compat` / `filename-compat`), `theme-archaeology` (`theme` / `theme-arch` / `theme-inventory`), `theme-materialize` (`materialize` / `theme-materialise`), `link-audit` (`links` / `output-audit`), `frontmatter-review` (`fm-review` / `fmreview`), `hugo-inventory` (`hugo-inv`), `hugo` (`hugo-emit`), `jekyll-inventory` (`jekyll-inv` / `jekyll-archaeology`), `jekyll` (`jekyll-emit`), `ghost-inventory` (`ghost-inv`), `ghost`, `mkdocs-inventory` (`mkdocs-inv`), `mkdocs` (`mkdocs-emit`), `mastodon-inventory` (`mastodon-inv` / `masto-inventory`), `mastodon` (`masto` / `mastodon-emit`), `atproto-inventory` (`atproto-inv`), `atproto` (`atproto-emit`), `enex-inventory` (`enex-inv`), `enex` (`enex-emit`), `substack-inventory` (`substack-inv`), or `substack` (`substack-emit`) |
 | `--out=DIR` | `migration-report` | Output directory (**must differ from inputs**); must be explicit for `astro-import-plan` |
 | `--root=DIR` | `.` | Astro archaeology root, Starlight project root, asset-filename content tree, theme scan root, Hugo project root for `hugo` / `hugo-inventory`, Jekyll site source root, generated HTML tree for `link-audit`, MkDocs project root for `mkdocs-inventory` / `mkdocs`, unpacked Ghost export root for `ghost-inventory` / `ghost`, unpacked Mastodon archive for `mastodon` / `mastodon-inventory`, AT Protocol export root for `atproto-inventory` / `atproto`, Evernote `*.enex` directory for `enex-inventory` / `enex`, or unpacked Substack export root for `substack-inventory` / `substack`; must be explicit for `astro-import-plan` |
@@ -330,7 +332,19 @@ zig build test   # with BORIS_BIN exported or `boris` on PATH (see Boris pins)
 | `--max-pages=N` | `40` | Starlight converted-page cap (dogfood often 40–80) |
 | `--boris=PATH` | `BORIS_BIN` / PATH | Product `boris` binary for Starlight compile verification; falls back to `BORIS_BIN` then `boris` on PATH |
 
-Exit codes: **0** success, **2** usage, **3** I/O error.
+| Exit code | Meaning |
+|-----------|---------|
+| 0 | Success |
+| 2 | Usage error or invocation refusal: unknown or invalid flags, missing required flags, input/output overlap, a symlink in an input or output path, or an unowned non-empty `--out` |
+| 3 | I/O or conversion failure after the invocation is accepted |
+
+#### Machine-readable output
+
+`--list-modes --json` writes one JSON document to stdout. Its `schema_version` is 1. Each entry in `modes` comes from the registry in `modes.zig` and includes the canonical `name`, `aliases`, `kind`, `family`, optional `inventory_mode`, `format_id`, `format_schema`, mode-specific `flags`, and `writes`. A flag row uses `input` or `output` for path arguments, `file` or `dir` for the path kind, and `extension` for a required file extension. The output is byte-stable across runs.
+
+`--progress-json` writes one NDJSON record per line to stderr and suppresses human progress lines. The first record is `{"event":"hello","tool":"boris-migration-lab/<version>","progress_schema":1}`. A migration run then emits `phase-started` and `phase-finished` records for validation and for the mode kind, followed by one final record. Success ends in a `done` record with `exit` and `outputs`. Failure ends in an `error` record with `code`, `message`, and optional `path`. Records contain paths and diagnostic text, never file contents.
+
+If argument parsing fails before a mode starts, `--progress-json` still emits the `hello` record and a final `error` record.
 
 ---
 

@@ -58,6 +58,7 @@
         "substack_emit.zig",
         "migration_semantics.zig",
         "publication.zig",
+        "progress.zig",
         "archaeology.zig",
         "fixtures",
         "schema-validation",
