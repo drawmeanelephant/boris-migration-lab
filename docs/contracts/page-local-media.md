@@ -13,7 +13,18 @@ media may not.
 - Copy referenced local media bytes unchanged. Never fetch network media and
   never mutate the source vault, export, or dump.
 - Rewrite generated Markdown/HTML references at emission time to the sibling
-  `<stem>.assets/…` form for the page that contains the reference.
+  `<stem>.assets/…` form for the page that contains the reference. The common
+  covered forms are Obsidian wiki embeds, inline Markdown images,
+  reference-style image definitions, and HTML `<img src>` references; Notion
+  inline Markdown links/images use the existing inline-link pass, while
+  reference-style image definitions and HTML `<img src>` use the shared local
+  media pass.
+- Normalize local reference paths lexically before lookup. Valid internal
+  `.`/`..` segments may normalize to an in-root exact path, and exact
+  normalized in-root matches win before any documented basename fallback.
+  Absolute paths, drive-prefixed paths, Windows separators, and references
+  that escape the source root are refused. A traversal-shaped reference never
+  uses basename fallback.
 - Shape within-tree names with the shared Boris-safe asset filename sanitizer.
   Resolve case-insensitive name collisions and file/directory prefix collisions
   deterministically within each page; collisions are review evidence.
@@ -43,4 +54,4 @@ Instagram report schema is 3 and its media manifest schema is 2. Each record
 media item reports its owner-page copy in `content_asset`/`reference` and, when
 the generated archive trunk also uses it as a feed cover, the second copy in
 `trunk_asset`/`trunk_reference`. Missing, unsafe, symlinked, or otherwise
-rejected media keeps a null/empty destination and review evidence.
+rejected or copy-failed media keeps null destination/reference fields and review evidence. Instagram destination fields are populated only after the corresponding bytes are actually emitted.

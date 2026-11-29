@@ -23,7 +23,7 @@ Page filenames follow Notion’s `Title <32-hex-id>.md` convention (hex ids only
 ## Expected conversion signals
 
 - Unambiguous nested page link → `[[Home/Nested-Guide]]`
-- Attachment → rewritten path under `media/` and listed in `media_manifest.json`
+- Attachment → rewritten to a page-local `<stem>.assets/` reference under `content/` and listed in `media_manifest.json`
 - `Shared Name.md` → ambiguous (human review; raw retained)
 - Missing page → unresolved (human review; raw retained)
 - Database CSV → `unsupported_items` / `database_csv` (never silent drop)

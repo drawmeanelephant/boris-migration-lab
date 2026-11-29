@@ -1213,6 +1213,7 @@ fn classifyMediaPresence(io: Io, dump: Io.Dir, rec: *IgRecord, retain: std.mem.A
         // filesystem, and leave `asset_ref` empty so the copy pass skips it.
         if (!isSafeMediaUri(uri)) {
             m.present = false;
+            m.destination_rejected = true;
             m.asset_ref = "";
             rec.conversion = ConversionClass.worse(rec.conversion, .human_review);
             var unsafe_notes: std.ArrayList([]const u8) = .empty;
@@ -1228,6 +1229,7 @@ fn classifyMediaPresence(io: Io, dump: Io.Dir, rec: *IgRecord, retain: std.mem.A
 
         if (hasSymlinkComponent(io, dump, uri)) {
             m.present = false;
+            m.destination_rejected = true;
             m.asset_ref = "";
             rec.conversion = ConversionClass.worse(rec.conversion, .human_review);
             var symlink_notes: std.ArrayList([]const u8) = .empty;
@@ -1320,6 +1322,7 @@ fn assignMediaDestinations(retain: std.mem.Allocator, records: []IgRecord) !void
 
     for (records) |*rec| {
         for (rec.media, 0..) |*m, media_index| {
+            if (!m.present or m.destination_rejected) continue;
             const ext = (try validatedMediaExtension(retain, m.uri)) orelse {
                 m.present = false;
                 m.destination_rejected = true;
@@ -2136,7 +2139,7 @@ pub fn run(io: Io, gpa: std.mem.Allocator, opts: RunOptions) !void {
 
     try writeThemeShell(io, out_root);
 
-    // Copy media into theme (only referenced files that exist)
+    // Copy present record media into owning content trees
     var media_manifest: std.ArrayList(MediaManifestEntry) = .empty;
     defer media_manifest.deinit(gpa);
     var missing_media: std.ArrayList(MediaManifestEntry) = .empty;
@@ -2148,36 +2151,49 @@ pub fn run(io: Io, gpa: std.mem.Allocator, opts: RunOptions) !void {
             if (m.present and isVideoMediaAsset(m.asset_ref)) {
                 status = "video";
             }
-            var owner_path: []const u8 = "";
+            var emitted_owner_path: []const u8 = "";
+            var emitted_reference: []const u8 = "";
+            var emitted_trunk_path: []const u8 = "";
+            var emitted_trunk_reference: []const u8 = "";
             if (m.present and m.asset_ref.len > 0) {
-                owner_path = try ownerAssetPath(retain, rec.*, m.asset_ref);
-                copyFileRel(io, dump, m.uri, out_root, owner_path) catch {
+                const owner_candidate = try ownerAssetPath(retain, rec.*, m.asset_ref);
+                if (copyFileRel(io, dump, m.uri, out_root, owner_candidate)) |_| {
+                    emitted_owner_path = owner_candidate;
+                    emitted_reference = m.asset_ref;
+                } else |_| {
                     status = "missing";
                     m.present = false;
+                    m.asset_ref = "";
+                    m.trunk_asset_ref = "";
+                    m.trunk_asset_path = "";
                     rec.conversion = ConversionClass.worse(rec.conversion, .human_review);
                     var notes: std.ArrayList([]const u8) = .empty;
                     try notes.appendSlice(retain, rec.notes);
                     try notes.append(retain, try std.fmt.allocPrint(retain, "media copy failed: {s}", .{m.uri}));
                     rec.notes = try notes.toOwnedSlice(retain);
-                };
+                }
             }
             if (m.present and m.trunk_asset_path.len > 0) {
-                copyFileRel(io, dump, m.uri, out_root, m.trunk_asset_path) catch {
+                if (copyFileRel(io, dump, m.uri, out_root, m.trunk_asset_path)) |_| {
+                    emitted_trunk_path = m.trunk_asset_path;
+                    emitted_trunk_reference = m.trunk_asset_ref;
+                } else |_| {
                     rec.conversion = ConversionClass.worse(rec.conversion, .human_review);
                     var notes: std.ArrayList([]const u8) = .empty;
                     try notes.appendSlice(retain, rec.notes);
                     try notes.append(retain, try std.fmt.allocPrint(retain, "archive trunk media copy failed: {s}", .{m.uri}));
                     rec.notes = try notes.toOwnedSlice(retain);
                     m.trunk_asset_ref = "";
-                };
+                    m.trunk_asset_path = "";
+                }
             }
             const entry: MediaManifestEntry = .{
                 .entity_id = rec.entity_id,
                 .source_uri = m.uri,
-                .content_asset = owner_path,
-                .reference = m.asset_ref,
-                .trunk_asset = m.trunk_asset_path,
-                .trunk_reference = m.trunk_asset_ref,
+                .content_asset = emitted_owner_path,
+                .reference = emitted_reference,
+                .trunk_asset = emitted_trunk_path,
+                .trunk_reference = emitted_trunk_reference,
                 .status = try retain.dupe(u8, status),
                 .kind = rec.kind.name(),
                 .creation_timestamp = m.creation_timestamp orelse rec.creation_timestamp,
@@ -2536,7 +2552,7 @@ test "fixture: symlinked Instagram media is refused" {
     try Io.Dir.cwd().createDirPath(io, dump ++ "/your_instagram_activity/content");
     try Io.Dir.cwd().createDirPath(io, dump ++ "/media/posts");
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = dump ++ "/your_instagram_activity/content/posts_1.json", .data =
-        \\[{"title":"linked media","creation_timestamp":1704067200,"media":[{"uri":"media/posts/alias.jpg"}]}]
+        \\[{"title":"linked media","creation_timestamp":1704067200,"media":[{"uri":"media/posts/alias.jpg"}]},{"title":"traversal media","creation_timestamp":1704067200,"media":[{"uri":"../../outside.jpg"}]}]
     });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = dump ++ "/outside.jpg", .data = "not-for-copy" });
     var media = try Io.Dir.cwd().openDir(io, dump ++ "/media/posts", .{});
@@ -2548,7 +2564,12 @@ test "fixture: symlinked Instagram media is refused" {
     const report = try readFileAlloc(io, root, "report.json", gpa);
     defer gpa.free(report);
     try std.testing.expect(std.mem.indexOf(u8, report, "symlink media path rejected") != null);
-    try std.testing.expect(!pathExists(io, root, "theme/assets/media/instagram/posts/2024/01/2024-01-01-linked-media-01.jpg"));
+    try std.testing.expect(std.mem.indexOf(u8, report, "unsafe media uri rejected") != null);
+    const manifest = try readFileAlloc(io, root, "media_manifest.json", gpa);
+    defer gpa.free(manifest);
+    try std.testing.expect(std.mem.indexOf(u8, manifest, "\"source_uri\": \"media/posts/alias.jpg\", \"content_asset\": null, \"reference\": null, \"trunk_asset\": null, \"trunk_reference\": null, \"status\": \"skipped\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, manifest, "\"source_uri\": \"../../outside.jpg\", \"content_asset\": null, \"reference\": null, \"trunk_asset\": null, \"trunk_reference\": null, \"status\": \"skipped\"") != null);
+    try std.testing.expect(!pathExists(io, root, "content/instagram/posts/2024/01/2024-01-01-linked-media.assets/2024-01-01-linked-media-01.jpg"));
 }
 
 test "fixture: hostile instagram dump cannot escape dump or output root" {
@@ -2795,4 +2816,32 @@ test "fixture: archive index links published .html paths that exist as content p
     const tag_page = try readFileAlloc(io, root, "content/instagram/tags/drawmeanelephant.md", gpa);
     defer gpa.free(tag_page);
     try std.testing.expect(std.mem.indexOf(u8, tag_page, "parent: instagram") != null);
+}
+
+test "fixture: instagram directory masquerade copy failure has truthful null manifest" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const dump = "fixtures/.ig-directory-dump";
+    const out = "fixtures/.ig-directory-out";
+    Io.Dir.cwd().deleteTree(io, dump) catch {};
+    Io.Dir.cwd().deleteTree(io, out) catch {};
+    defer Io.Dir.cwd().deleteTree(io, dump) catch {};
+    defer Io.Dir.cwd().deleteTree(io, out) catch {};
+
+    try Io.Dir.cwd().createDirPath(io, dump ++ "/your_instagram_activity/content");
+    try Io.Dir.cwd().createDirPath(io, dump ++ "/media/posts/dir.jpg");
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = dump ++ "/your_instagram_activity/content/posts_1.json", .data =
+        \\[{"title":"directory masquerade","creation_timestamp":1704067200,"media":[{"uri":"media/posts/dir.jpg"}]}]
+    });
+
+    try run(io, gpa, .{ .dump_dir = dump, .out_dir = out, .quiet = true });
+    var root = try Io.Dir.cwd().openDir(io, out, .{});
+    defer root.close(io);
+    const manifest = try readFileAlloc(io, root, "media_manifest.json", gpa);
+    defer gpa.free(manifest);
+    try std.testing.expect(std.mem.indexOf(u8, manifest, "\"source_uri\": \"media/posts/dir.jpg\", \"content_asset\": null, \"reference\": null, \"trunk_asset\": null, \"trunk_reference\": null, \"status\": \"missing\"") != null);
+    try std.testing.expect(!pathExists(io, root, "content/instagram/posts/2024/01/2024-01-01-directory-masquerade.assets/2024-01-01-directory-masquerade-01.jpg"));
+    const report = try readFileAlloc(io, root, "report.json", gpa);
+    defer gpa.free(report);
+    try std.testing.expect(std.mem.indexOf(u8, report, "media copy failed: media/posts/dir.jpg") != null);
 }
