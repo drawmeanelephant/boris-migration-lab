@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://drawmeanelephant.github.io/boris/schemas/notion-media-manifest-2.schema.json",
+  "title": "Boris migration lab Notion media manifest v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [ "format", "schema_version", "policy", "entries" ],
+  "properties": {
+    "format": { "const": "boris-notion-media-manifest" },
+    "schema_version": { "const": 2 },
+    "policy": { "type": "string", "minLength": 1 },
+    "entries": {
+      "type": "array",
+      "items": { "$ref": "https://drawmeanelephant.github.io/boris/schemas/migration-lab-evidence-1.schema.json#/$defs/mediaInventoryEntry" }
+    }
+  }
+}

@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://drawmeanelephant.github.io/boris/schemas/instagram-media-manifest-2.schema.json",
+  "title": "Boris migration lab Instagram media manifest v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [ "format", "schema_version", "policy", "note", "entries" ],
+  "properties": {
+    "format": { "const": "boris-instagram-media-manifest" },
+    "schema_version": { "const": 2 },
+    "policy": { "type": "string", "minLength": 1 },
+    "note": { "type": "string", "minLength": 1 },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "entity_id",
+          "source_uri",
+          "content_asset",
+          "reference",
+          "trunk_asset",
+          "trunk_reference",
+          "status",
+          "kind"
+        ],
+        "properties": {
+          "entity_id": { "$ref": "https://drawmeanelephant.github.io/boris/schemas/migration-lab-evidence-1.schema.json#/$defs/entityId" },
+          "source_uri": { "type": "string" },
+          "content_asset": {
+            "anyOf": [
+              { "$ref": "https://drawmeanelephant.github.io/boris/schemas/migration-lab-evidence-1.schema.json#/$defs/outputPath" },
+              { "type": "null" }
+            ]
+          },
+          "reference": {
+            "anyOf": [
+              { "$ref": "https://drawmeanelephant.github.io/boris/schemas/migration-lab-evidence-1.schema.json#/$defs/normalizedRelativePath" },
+              { "type": "null" }
+            ]
+          },
+          "trunk_asset": {
+            "anyOf": [
+              { "$ref": "https://drawmeanelephant.github.io/boris/schemas/migration-lab-evidence-1.schema.json#/$defs/outputPath" },
+              { "type": "null" }
+            ]
+          },
+          "trunk_reference": {
+            "anyOf": [
+              { "$ref": "https://drawmeanelephant.github.io/boris/schemas/migration-lab-evidence-1.schema.json#/$defs/normalizedRelativePath" },
+              { "type": "null" }
+            ]
+          },
+          "status": { "enum": [ "present", "missing", "video", "skipped" ] },
+          "kind": { "enum": [ "post", "reel", "story", "other", "unknown" ] }
+        }
+      }
+    }
+  }
+}
