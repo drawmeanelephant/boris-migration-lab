@@ -1068,7 +1068,15 @@ fn rewriteLocalMediaForms(
 
         if (hit.protection != .active) {
             try out.appendSlice(allocator, raw);
-            if (hit.protection == .invalid_definition) {
+            if (hit.protection == .unsupported_form) {
+                class = ConversionClass.worse(class, .human_review);
+                try appendMediaRewriteFinding(allocator, findings, source_path, raw, target, .unresolved, null, "unsupported_markdown_media_form: complex or malformed Markdown media form left unchanged");
+                try hazards.append(allocator, .{ .kind = .unresolved_link, .source_path = source_path, .detail = try allocator.dupe(u8, raw) });
+            } else if (hit.protection == .unsupported_reference_title) {
+                class = ConversionClass.worse(class, .human_review);
+                try appendMediaRewriteFinding(allocator, findings, source_path, raw, target, .unresolved, null, "unsupported_reference_title: reference definition title is unsupported; left unchanged");
+                try hazards.append(allocator, .{ .kind = .unresolved_link, .source_path = source_path, .detail = try allocator.dupe(u8, raw) });
+            } else if (hit.protection == .invalid_definition) {
                 class = ConversionClass.worse(class, .human_review);
                 try appendMediaRewriteFinding(allocator, findings, source_path, raw, target, .unresolved, null, "invalid_reference_definition: unsupported or malformed definition left unchanged");
                 try hazards.append(allocator, .{ .kind = .unresolved_link, .source_path = source_path, .detail = try allocator.dupe(u8, raw) });
@@ -3142,6 +3150,83 @@ test "fixture: obsidian comments protect wiki and media forms" {
     const report = try readFileAlloc(io, root, "report.json", gpa);
     defer gpa.free(report);
     try std.testing.expect(std.mem.indexOf(u8, report, "html_comment: commented reference left unchanged") != null);
+}
+
+test "fixture: obsidian strict markdown residual media evidence" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const vault = "fixtures/.test-obsidian-strict-markdown";
+    const out = "fixtures/.test-obsidian-strict-markdown-out";
+    Io.Dir.cwd().deleteTree(io, vault) catch {};
+    Io.Dir.cwd().deleteTree(io, out) catch {};
+    defer Io.Dir.cwd().deleteTree(io, vault) catch {};
+    defer Io.Dir.cwd().deleteTree(io, out) catch {};
+
+    try Io.Dir.cwd().createDirPath(io, vault ++ "/Notes");
+    try Io.Dir.cwd().createDirPath(io, vault ++ "/Attachments");
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/Attachments/inactive.png", .data = "inactive" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/Attachments/active.png", .data = "active" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/Attachments/title.png", .data = "title" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/Attachments/comment.png", .data = "comment" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/Attachments/multi.png", .data = "multi" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/Attachments/badmulti.png", .data = "badmulti" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = vault ++ "/Notes/Page.md", .data =
+        \\# Page
+        \\
+        \\`unclosed
+        \\<!-- ` ![c](Attachments/inactive.png) -->
+        \\![active](Attachments/active.png)
+        \\
+        \\![x][titled]
+        \\
+        \\[titled]: Attachments/title.png
+        \\"title"
+        \\
+        \\<!-- ![x][commentref] -->
+        \\<!-- [commentref]: Attachments/comment.png -->
+        \\
+        \\![multi](
+        \\Attachments/multi.png)
+        \\
+        \\![badmulti](
+        \\Attachments/badmulti.png
+        \\)
+        \\
+    });
+
+    try run(io, gpa, .{ .vault_dir = vault, .out_dir = out, .quiet = true });
+    var root = try Io.Dir.cwd().openDir(io, out, .{});
+    defer root.close(io);
+    try std.testing.expect(pathExists(io, root, "content/Notes/Page.assets/Attachments/active.png"));
+    try std.testing.expect(pathExists(io, root, "content/Notes/Page.assets/Attachments/multi.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Notes/Page.assets/Attachments/inactive.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Notes/Page.assets/Attachments/title.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Notes/Page.assets/Attachments/comment.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Notes/Page.assets/Attachments/badmulti.png"));
+
+    const active_bytes = try readFileAlloc(io, root, "content/Notes/Page.assets/Attachments/active.png", gpa);
+    defer gpa.free(active_bytes);
+    try std.testing.expectEqualStrings("active", active_bytes);
+    const multi_bytes = try readFileAlloc(io, root, "content/Notes/Page.assets/Attachments/multi.png", gpa);
+    defer gpa.free(multi_bytes);
+    try std.testing.expectEqualStrings("multi", multi_bytes);
+
+    const page = try readFileAlloc(io, root, "content/Notes/Page.md", gpa);
+    defer gpa.free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<!-- ` ![c](Attachments/inactive.png) -->") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![active](Page.assets/Attachments/active.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "[titled]: Attachments/title.png") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<!-- [commentref]: Attachments/comment.png -->") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![multi](\nPage.assets/Attachments/multi.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![badmulti](\nAttachments/badmulti.png\n)") != null);
+
+    const report = try readFileAlloc(io, root, "report.json", gpa);
+    defer gpa.free(report);
+    try std.testing.expect(std.mem.indexOf(u8, report, "html_comment: commented reference left unchanged") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "unsupported_reference_title: reference definition title is unsupported; left unchanged") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "unsupported_markdown_media_form: complex or malformed Markdown media form left unchanged") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "<!-- [commentref]: Attachments/comment.png -->") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "Attachments/badmulti.png") != null);
 }
 
 test "fixture: obsidian percent encoded leading delimiters resolve exact root files" {

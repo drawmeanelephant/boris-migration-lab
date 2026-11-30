@@ -1003,7 +1003,13 @@ fn rewriteLocalMediaForms(
         const raw = body[hit.start..hit.end];
         if (hit.protection != .active) {
             try out.appendSlice(retain, raw);
-            if (hit.protection == .invalid_definition) {
+            if (hit.protection == .unsupported_form) {
+                class = ConversionClass.worse(class, .human_review);
+                try appendLocalMediaFinding(retain, page_links, page_export_path, raw, .unresolved, null, "unsupported_markdown_media_form: complex or malformed Markdown media form left unchanged");
+            } else if (hit.protection == .unsupported_reference_title) {
+                class = ConversionClass.worse(class, .human_review);
+                try appendLocalMediaFinding(retain, page_links, page_export_path, raw, .unresolved, null, "unsupported_reference_title: reference definition title is unsupported; left unchanged");
+            } else if (hit.protection == .invalid_definition) {
                 class = ConversionClass.worse(class, .human_review);
                 try appendLocalMediaFinding(retain, page_links, page_export_path, raw, .unresolved, null, "invalid_reference_definition: unsupported or malformed definition left unchanged");
             } else if (hit.protection == .duplicate_definition) {
@@ -1123,12 +1129,15 @@ fn rewriteBody(
         if (hit.in_fence) {
             try out.appendSlice(retain, raw_full);
             const unsupported_container = hit.protection == .unsupported_container or hit.protection == .html_comment;
-            if (unsupported_container) class = ConversionClass.worse(class, .human_review);
+            const unsupported_form = hit.protection == .unsupported_form;
+            if (unsupported_container or unsupported_form) class = ConversionClass.worse(class, .human_review);
             try page_links.append(retain, .{
                 .source_path = page_export_path,
                 .raw = try retain.dupe(u8, raw_full),
-                .status = if (unsupported_container) .unresolved else .skipped_fence,
-                .note = if (unsupported_container)
+                .status = if (unsupported_container or unsupported_form) .unresolved else .skipped_fence,
+                .note = if (unsupported_form)
+                    "unsupported_markdown_media_form: complex or malformed Markdown media form left unchanged"
+                else if (unsupported_container)
                     if (hit.protection == .html_comment) "html_comment: commented reference left unchanged" else "unsupported_container: container-context reference left unchanged"
                 else if (hit.protection == .indented_code)
                     "inside indented code; left unchanged"
@@ -2749,6 +2758,82 @@ test "fixture: notion container fences protect inactive media and mark container
     defer gpa.free(report);
     try std.testing.expect(std.mem.indexOf(u8, report, "unsupported_container: container-context reference left unchanged") != null);
     try std.testing.expect(std.mem.indexOf(u8, report, "\"raw\": \"![top-active](media/active.png)\"") != null);
+}
+
+test "fixture: notion strict markdown residual media evidence" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const export_dir = "fixtures/.test-notion-strict-markdown";
+    const out = "fixtures/.test-notion-strict-markdown-out";
+    Io.Dir.cwd().deleteTree(io, export_dir) catch {};
+    Io.Dir.cwd().deleteTree(io, out) catch {};
+    defer Io.Dir.cwd().deleteTree(io, export_dir) catch {};
+    defer Io.Dir.cwd().deleteTree(io, out) catch {};
+
+    try Io.Dir.cwd().createDirPath(io, export_dir ++ "/media");
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/inactive.png", .data = "inactive" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/active.png", .data = "active" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/title.png", .data = "title" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/comment.png", .data = "comment" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/multi.png", .data = "multi" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/media/badmulti.png", .data = "badmulti" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = export_dir ++ "/Page.md", .data =
+        \\# Page
+        \\
+        \\`unclosed
+        \\<!-- ` ![c](media/inactive.png) -->
+        \\![active](media/active.png)
+        \\
+        \\![x][titled]
+        \\
+        \\[titled]: media/title.png
+        \\"title"
+        \\
+        \\<!-- ![x][commentref] -->
+        \\<!-- [commentref]: media/comment.png -->
+        \\
+        \\![multi](
+        \\media/multi.png)
+        \\
+        \\![badmulti](
+        \\media/badmulti.png
+        \\)
+        \\
+    });
+
+    try run(io, gpa, .{ .export_dir = export_dir, .out_dir = out, .quiet = true });
+    var root = try Io.Dir.cwd().openDir(io, out, .{});
+    defer root.close(io);
+    try std.testing.expect(pathExists(io, root, "content/Page.assets/media/active.png"));
+    try std.testing.expect(pathExists(io, root, "content/Page.assets/media/multi.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Page.assets/media/inactive.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Page.assets/media/title.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Page.assets/media/comment.png"));
+    try std.testing.expect(!pathExists(io, root, "content/Page.assets/media/badmulti.png"));
+
+    const active_bytes = try readFileAlloc(io, root, "content/Page.assets/media/active.png", gpa);
+    defer gpa.free(active_bytes);
+    try std.testing.expectEqualStrings("active", active_bytes);
+    const multi_bytes = try readFileAlloc(io, root, "content/Page.assets/media/multi.png", gpa);
+    defer gpa.free(multi_bytes);
+    try std.testing.expectEqualStrings("multi", multi_bytes);
+
+    const page = try readFileAlloc(io, root, "content/Page.md", gpa);
+    defer gpa.free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<!-- ` ![c](media/inactive.png) -->") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![active](Page.assets/media/active.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "[titled]: media/title.png") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<!-- [commentref]: media/comment.png -->") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![multi](Page.assets/media/multi.png)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "![badmulti](\nmedia/badmulti.png\n)") != null);
+
+    const report = try readFileAlloc(io, root, "report.json", gpa);
+    defer gpa.free(report);
+    try std.testing.expect(std.mem.indexOf(u8, report, "html_comment: commented reference left unchanged") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "unsupported_reference_title: reference definition title is unsupported; left unchanged") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "unsupported_markdown_media_form: complex or malformed Markdown media form left unchanged") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "<!-- [commentref]: media/comment.png -->") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "media/badmulti.png") != null);
 }
 
 test "fixture: notion conservative scanner adversarial matrix" {
