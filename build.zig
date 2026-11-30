@@ -71,6 +71,7 @@ pub fn build(b: *std.Build) void {
         "test",
     });
     schema_test_cmd.setCwd(b.path("."));
-    const schema_test_step = b.step("schema-test", "Run the real Draft 2020-12 Astro import schema matrix (requires npm ci in schema-validation)");
+    schema_test_cmd.step.dependOn(b.getInstallStep());
+    const schema_test_step = b.step("schema-test", "Run the real Draft 2020-12 schema matrix (requires npm ci in schema-validation)");
     schema_test_step.dependOn(&schema_test_cmd.step);
 }

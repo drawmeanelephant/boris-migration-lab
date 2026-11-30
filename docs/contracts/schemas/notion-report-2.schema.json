@@ -1,0 +1,183 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://drawmeanelephant.github.io/boris/schemas/notion-report-2.schema.json",
+  "title": "Boris migration lab Notion report v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "schema_version",
+    "tool_version",
+    "source_export",
+    "summary",
+    "pages",
+    "links",
+    "hazards",
+    "media",
+    "unsupported_items",
+    "human_review"
+  ],
+  "properties": {
+    "format": { "const": "boris-notion-migration-lab" },
+    "schema_version": { "const": 2 },
+    "tool_version": { "const": "0.2.0" },
+    "source_export": { "type": "string", "minLength": 1 },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pages",
+        "media",
+        "links_resolved",
+        "links_unresolved",
+        "links_ambiguous",
+        "databases"
+      ],
+      "properties": {
+        "pages": { "type": "integer", "minimum": 0 },
+        "media": { "type": "integer", "minimum": 0 },
+        "links_resolved": { "type": "integer", "minimum": 0 },
+        "links_unresolved": { "type": "integer", "minimum": 0 },
+        "links_ambiguous": { "type": "integer", "minimum": 0 },
+        "databases": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "pages": {
+      "type": "array",
+      "items": { "$ref": "https://drawmeanelephant.github.io/boris/schemas/migration-lab-evidence-1.schema.json#/$defs/pageRecord" }
+    },
+    "links": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [ "source_path", "raw", "status", "resolved_to", "note" ],
+        "properties": {
+          "source_path": { "$ref": "https://drawmeanelephant.github.io/boris/schemas/migration-lab-evidence-1.schema.json#/$defs/sourceRelativePath" },
+          "raw": { "type": "string" },
+          "status": {
+            "enum": [
+              "resolved",
+              "unresolved",
+              "ambiguous",
+              "external_skipped",
+              "skipped_fence",
+              "unsupported_embed",
+              "media_copy_rejected"
+            ]
+          },
+          "resolved_to": {
+            "anyOf": [
+              { "$ref": "https://drawmeanelephant.github.io/boris/schemas/migration-lab-evidence-1.schema.json#/$defs/normalizedRelativePath" },
+              { "type": "null" }
+            ]
+          },
+          "note": { "type": "string" }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "status": { "const": "resolved" }
+              },
+              "required": [ "status" ]
+            },
+            "then": {
+              "properties": {
+                "resolved_to": { "$ref": "https://drawmeanelephant.github.io/boris/schemas/migration-lab-evidence-1.schema.json#/$defs/normalizedRelativePath" }
+              }
+            },
+            "else": {
+              "properties": {
+                "resolved_to": { "type": "null" }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "hazards": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [ "kind", "source_path", "detail" ],
+        "properties": {
+          "kind": {
+            "enum": [
+              "database_csv",
+              "relation_or_rollup",
+              "synced_block",
+              "embed",
+              "unsupported_block",
+              "unknown_frontmatter_key",
+              "incompatible_frontmatter",
+              "ambiguous_link",
+              "unresolved_link",
+              "deep_hierarchy"
+            ]
+          },
+          "source_path": { "$ref": "https://drawmeanelephant.github.io/boris/schemas/migration-lab-evidence-1.schema.json#/$defs/sourceRelativePath" },
+          "detail": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "media": {
+      "type": "array",
+      "items": { "$ref": "https://drawmeanelephant.github.io/boris/schemas/migration-lab-evidence-1.schema.json#/$defs/mediaInventoryEntry" }
+    },
+    "unsupported_items": {
+      "type": "array",
+      "items": {
+        "allOf": [
+          { "$ref": "https://drawmeanelephant.github.io/boris/schemas/migration-lab-evidence-1.schema.json#/$defs/unsupportedItem" },
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "database_csv",
+                  "entity_id_collision",
+                  "other"
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    "human_review": {
+      "type": "array",
+      "items": {
+        "allOf": [
+          { "$ref": "https://drawmeanelephant.github.io/boris/schemas/migration-lab-evidence-1.schema.json#/$defs/humanReview" },
+          {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "unknown_frontmatter_key",
+                  "incompatible_frontmatter",
+                  "database_row_page",
+                  "deep_hierarchy",
+                  "database_csv",
+                  "relation_or_rollup",
+                  "synced_block",
+                  "embed",
+                  "unsupported_block",
+                  "unresolved",
+                  "ambiguous",
+                  "unsupported_embed",
+                  "media_copy_rejected",
+                  "unresolved_link",
+                  "ambiguous_link",
+                  "ambiguous_parent",
+                  "unresolved_parent",
+                  "entity_id_collision"
+                ]
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

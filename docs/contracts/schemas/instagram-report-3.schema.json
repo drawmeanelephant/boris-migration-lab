@@ -1,0 +1,188 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://drawmeanelephant.github.io/boris/schemas/instagram-report-3.schema.json",
+  "title": "Boris migration lab Instagram report v3",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "schema_version",
+    "tool_version",
+    "source_dump",
+    "summary",
+    "pages",
+    "media_manifest",
+    "missing_media"
+  ],
+  "properties": {
+    "format": { "const": "boris-instagram-migration-lab" },
+    "schema_version": { "const": 3 },
+    "tool_version": { "const": "0.3.0" },
+    "source_dump": { "type": "string", "minLength": 1 },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pages",
+        "posts",
+        "reels",
+        "stories",
+        "other",
+        "media_manifest",
+        "missing_media",
+        "human_review",
+        "unsupported"
+      ],
+      "properties": {
+        "pages": { "type": "integer", "minimum": 0 },
+        "posts": { "type": "integer", "minimum": 0 },
+        "reels": { "type": "integer", "minimum": 0 },
+        "stories": { "type": "integer", "minimum": 0 },
+        "other": { "type": "integer", "minimum": 0 },
+        "media_manifest": { "type": "integer", "minimum": 0 },
+        "missing_media": { "type": "integer", "minimum": 0 },
+        "human_review": { "type": "integer", "minimum": 0 },
+        "unsupported": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "pages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "output_path",
+          "entity_id",
+          "human_entity_id",
+          "human_slug",
+          "kind",
+          "title",
+          "timestamp",
+          "iso_timestamp",
+          "conversion",
+          "source_json_path",
+          "media_count",
+          "id_strategy",
+          "cover_asset",
+          "hashtags",
+          "notes"
+        ],
+        "properties": {
+          "output_path": { "$ref": "https://drawmeanelephant.github.io/boris/schemas/migration-lab-evidence-1.schema.json#/$defs/outputPath" },
+          "entity_id": { "$ref": "https://drawmeanelephant.github.io/boris/schemas/migration-lab-evidence-1.schema.json#/$defs/entityId" },
+          "human_entity_id": { "$ref": "https://drawmeanelephant.github.io/boris/schemas/migration-lab-evidence-1.schema.json#/$defs/entityId" },
+          "human_slug": { "type": "string" },
+          "kind": { "enum": [ "post", "reel", "story", "other", "unknown" ] },
+          "title": { "type": "string" },
+          "timestamp": { "type": [ "integer", "null" ] },
+          "iso_timestamp": {
+            "anyOf": [
+              { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
+              { "type": "null" }
+            ]
+          },
+          "conversion": { "$ref": "https://drawmeanelephant.github.io/boris/schemas/migration-lab-evidence-1.schema.json#/$defs/conversionClass" },
+          "source_json_path": { "$ref": "https://drawmeanelephant.github.io/boris/schemas/migration-lab-evidence-1.schema.json#/$defs/sourceRelativePath" },
+          "media_count": { "type": "integer", "minimum": 0 },
+          "id_strategy": { "enum": [ "durable_export_id", "fallback_hash" ] },
+          "cover_asset": {
+            "anyOf": [
+              { "$ref": "https://drawmeanelephant.github.io/boris/schemas/migration-lab-evidence-1.schema.json#/$defs/normalizedRelativePath" },
+              { "type": "null" }
+            ]
+          },
+          "hashtags": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "notes": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "timestamp": { "type": "null" }
+              },
+              "required": [ "timestamp" ]
+            },
+            "then": {
+              "properties": {
+                "iso_timestamp": { "type": "null" }
+              }
+            },
+            "else": {
+              "properties": {
+                "iso_timestamp": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "media_manifest": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "entity_id",
+          "source_uri",
+          "content_asset",
+          "reference",
+          "trunk_asset",
+          "trunk_reference",
+          "status",
+          "kind",
+          "creation_timestamp"
+        ],
+        "properties": {
+          "entity_id": { "$ref": "https://drawmeanelephant.github.io/boris/schemas/migration-lab-evidence-1.schema.json#/$defs/entityId" },
+          "source_uri": { "type": "string" },
+          "content_asset": {
+            "anyOf": [
+              { "$ref": "https://drawmeanelephant.github.io/boris/schemas/migration-lab-evidence-1.schema.json#/$defs/outputPath" },
+              { "type": "null" }
+            ]
+          },
+          "reference": {
+            "anyOf": [
+              { "$ref": "https://drawmeanelephant.github.io/boris/schemas/migration-lab-evidence-1.schema.json#/$defs/normalizedRelativePath" },
+              { "type": "null" }
+            ]
+          },
+          "trunk_asset": {
+            "anyOf": [
+              { "$ref": "https://drawmeanelephant.github.io/boris/schemas/migration-lab-evidence-1.schema.json#/$defs/outputPath" },
+              { "type": "null" }
+            ]
+          },
+          "trunk_reference": {
+            "anyOf": [
+              { "$ref": "https://drawmeanelephant.github.io/boris/schemas/migration-lab-evidence-1.schema.json#/$defs/normalizedRelativePath" },
+              { "type": "null" }
+            ]
+          },
+          "status": { "enum": [ "present", "missing", "video", "skipped" ] },
+          "kind": { "enum": [ "post", "reel", "story", "other", "unknown" ] },
+          "creation_timestamp": { "type": [ "integer", "null" ] }
+        }
+      }
+    },
+    "missing_media": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [ "entity_id", "source_uri", "status" ],
+        "properties": {
+          "entity_id": { "$ref": "https://drawmeanelephant.github.io/boris/schemas/migration-lab-evidence-1.schema.json#/$defs/entityId" },
+          "source_uri": { "type": "string" },
+          "status": { "const": "missing" }
+        }
+      }
+    }
+  }
+}

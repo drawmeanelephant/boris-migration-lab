@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://drawmeanelephant.github.io/boris/schemas/migration-lab-evidence-1.schema.json",
+  "title": "Shared migration lab evidence definitions v1",
+  "$defs": {
+    "normalizedRelativePath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/)(?!.*\\\\)(?!.*(?:^|/)\\.{1,2}(?:/|$))(?!.*//).+$"
+    },
+    "sourceRelativePath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/)(?!.*(?:^|/)\\.{1,2}(?:/|$))(?!.*//).+$"
+    },
+    "outputPath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^content/(?!/)(?!.*\\\\)(?!.*(?:^|/)\\.{1,2}(?:/|$))(?!.*//).+$"
+    },
+    "entityId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "pattern": "^(?!/)(?!.*\\\\)(?!.*(?:^|/)\\.{1,2}(?:/|$))(?!.*//)(?!.*[\\s#?%]).+$"
+    },
+    "evidenceKey": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z][a-z0-9_]*$"
+    },
+    "conversionClass": {
+      "enum": [ "exact", "transformed", "unsupported", "human_review" ]
+    },
+    "assetCopy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "page_output_path",
+        "output_path",
+        "reference",
+        "copied",
+        "status",
+        "reason"
+      ],
+      "properties": {
+        "page_output_path": { "$ref": "#/$defs/outputPath" },
+        "output_path": { "$ref": "#/$defs/outputPath" },
+        "reference": { "$ref": "#/$defs/normalizedRelativePath" },
+        "copied": { "type": "boolean" },
+        "status": {
+          "enum": [
+            "copied",
+            "symlink_rejected",
+            "unsafe_path_rejected",
+            "destination_collision",
+            "copy_failed"
+          ]
+        },
+        "reason": { "type": "string" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": { "const": "copied" }
+            },
+            "required": [ "status" ]
+          },
+          "then": {
+            "properties": {
+              "copied": { "const": true }
+            }
+          },
+          "else": {
+            "properties": {
+              "copied": { "const": false },
+              "reason": { "minLength": 1 }
+            }
+          }
+        }
+      ]
+    },
+    "mediaInventoryEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [ "source_path", "referenced", "copied", "copies" ],
+      "properties": {
+        "source_path": { "$ref": "#/$defs/sourceRelativePath" },
+        "referenced": { "type": "boolean" },
+        "copied": { "type": "boolean" },
+        "copies": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/assetCopy" }
+        }
+      }
+    },
+    "unsupportedItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [ "source_path", "kind", "detail" ],
+      "properties": {
+        "source_path": { "$ref": "#/$defs/sourceRelativePath" },
+        "kind": { "$ref": "#/$defs/evidenceKey" },
+        "detail": { "type": "string", "minLength": 1 }
+      }
+    },
+    "humanReview": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [ "source_path", "reason", "detail" ],
+      "properties": {
+        "source_path": { "$ref": "#/$defs/sourceRelativePath" },
+        "reason": { "$ref": "#/$defs/evidenceKey" },
+        "detail": { "type": "string", "minLength": 1 }
+      }
+    },
+    "pageRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source_path",
+        "entity_id",
+        "output_path",
+        "title",
+        "conversion",
+        "notes"
+      ],
+      "properties": {
+        "source_path": { "$ref": "#/$defs/sourceRelativePath" },
+        "entity_id": { "$ref": "#/$defs/entityId" },
+        "output_path": { "$ref": "#/$defs/outputPath" },
+        "title": { "type": "string" },
+        "conversion": { "$ref": "#/$defs/conversionClass" },
+        "notes": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    }
+  }
+}

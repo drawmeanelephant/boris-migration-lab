@@ -1551,6 +1551,14 @@ format, schema_version, tool_version, source_export, summary,
 pages, links, hazards, media, unsupported_items, human_review
 ```
 
-Obsidian and Notion media manifests are schema 2; Instagram report/manifest schemas are 3/2 for the page-local media contract in [`docs/contracts/page-local-media.md`](docs/contracts/page-local-media.md).
+Obsidian and Notion media manifests are schema 2; Instagram report/manifest
+schemas are 3/2 for the page-local media contract in
+[`docs/contracts/page-local-media.md`](docs/contracts/page-local-media.md).
+Machine-readable JSON Schemas live in
+[`docs/contracts/schemas/`](docs/contracts/schemas/):
+`obsidian-report-2.schema.json`, `obsidian-attachments-manifest-2.schema.json`,
+`notion-report-2.schema.json`, `notion-media-manifest-2.schema.json`,
+`instagram-report-3.schema.json`, `instagram-media-manifest-2.schema.json`, and
+shared evidence definitions in `migration-lab-evidence-1.schema.json`.
 
 Bump `schema_version` if field meaning or required shape changes.
