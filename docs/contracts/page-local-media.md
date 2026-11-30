@@ -24,8 +24,16 @@ media may not.
   boundary, so an unclosed backtick in one paragraph cannot swallow supported
   active media in a later paragraph. Protected code forms are evidence but are
   never rewritten or copied; unclosed backtick runs are literal text and
-  cannot suppress later active references. This is deliberate importer
-  lexing, not a claim of full CommonMark coverage.
+  cannot suppress later active references. Scanning is block-first:
+  line/block structure is classified before inline interpretation. HTML
+  comment blocks, fenced/indented code, heading/thematic-break boundaries,
+  uncertain container lines, and reference-definition blocks therefore cannot
+  be swallowed by an unclosed inline-code span from a preceding paragraph.
+  Inline code and other inline constructs may span ordinary paragraph lines
+  but never cross a block boundary. Valid multiline inline destinations are
+  scanned; malformed or more complex inline forms remain raw with precise
+  `unsupported_markdown_media_form` evidence rather than disappearing. This
+  is deliberate importer lexing, not a claim of full CommonMark coverage.
 
   Container-aware Markdown is intentionally conservative. Simple
   blockquote/list-prefixed fence-looking lines open an uncertain container
@@ -57,8 +65,10 @@ media may not.
   `duplicate_reference_definition` evidence and never copy dead target bytes.
   Definition lines with trailing garbage, unsupported titles, missing
   destinations, or multiline destinations are not effective definitions; they
-  remain raw with `invalid_reference_definition` evidence and do not suppress
-  a later valid definition. Complete reference-style pairs inside protected
+  remain raw with `invalid_reference_definition` evidence (or precise
+  `unsupported_reference_title` evidence when the destination is otherwise
+  valid but the title form is unsupported) and do not suppress a later valid
+  definition. Complete reference-style pairs inside protected
   code/comment contexts produce protected-context evidence rather than
   disappearing. Whitespace inside angle-bracket destinations is significant
   filename data rather than disposable syntax whitespace.
